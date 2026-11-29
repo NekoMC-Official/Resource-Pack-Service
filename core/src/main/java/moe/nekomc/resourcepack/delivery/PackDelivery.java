@@ -16,6 +16,25 @@ public interface PackDelivery {
     int push(UUID player, boolean force);
 
     /**
+     * 解析本次实际下发的地址与摘要。水印关闭时就是当前包；开启时是该玩家的变体。
+     */
+    default PackTarget resolve(UUID player, String sha1) {
+        return new PackTarget(baseUrl(), sha1 == null ? "" : sha1);
+    }
+
+    /**
+     * 按已解析的目标推送；默认退回按摘要推送，保持老实现可用。
+     */
+    default int push(UUID player, PackTarget target, boolean force) {
+        return push(player, target.sha1(), force);
+    }
+
+    /** 当前水印服务；平台没有启用时返回 null。 */
+    default WatermarkService watermark() {
+        return null;
+    }
+
+    /**
      * 按指定摘要推送；实现方应把它当作“本次实际发出的摘要”，回执与去重都以它为准。
      * 默认实现忽略 sha1，老平台照旧用最近一次发布的摘要。
      */

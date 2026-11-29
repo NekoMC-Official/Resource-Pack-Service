@@ -99,6 +99,24 @@ class FanoutControllerTest {
     }
 
     @Test
+    void resolvesEachPlayerToItsOwnVariantAndPushesThatUrl() {
+        FakeDelivery delivery = new FakeDelivery();
+        delivery.variants = true;
+        FakeScheduler scheduler = new FakeScheduler();
+        FanoutController controller = controller(delivery, scheduler, 4, 0);
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+
+        controller.enqueue(List.of(first, second), "base", false);
+        scheduler.tick();
+
+        assertEquals(2, delivery.pushed.size());
+        assertEquals(2, delivery.sentSha.stream().distinct().count());
+        assertEquals("http://127.0.0.1/v/" + first, delivery.sentUrl.get(0));
+        assertEquals("http://127.0.0.1/v/" + second, delivery.sentUrl.get(1));
+    }
+
+    @Test
     void duplicateEnqueueForSamePlayerIsDropped() {
         FakeDelivery delivery = new FakeDelivery();
         FakeScheduler scheduler = new FakeScheduler();
@@ -138,6 +156,8 @@ class FanoutControllerTest {
     private static final class FakeDelivery implements PackDelivery {
         private final List<UUID> pushed = new ArrayList<>();
         private final List<String> sentSha = new ArrayList<>();
+        private final List<String> sentUrl = new ArrayList<>();
+        private boolean variants;
         private final Map<UUID, String> loaded = new HashMap<>();
 
         @Override
@@ -150,6 +170,20 @@ class FanoutControllerTest {
             pushed.add(player);
             sentSha.add(sha1);
             return 1;
+        }
+
+        @Override
+        public int push(UUID player, PackTarget target, boolean force) {
+            sentUrl.add(target.url());
+            return push(player, target.sha1(), force);
+        }
+
+        @Override
+        public PackTarget resolve(UUID player, String sha1) {
+            if (!variants) {
+                return PackDelivery.super.resolve(player, sha1);
+            }
+            return new PackTarget("http://127.0.0.1/v/" + player, sha1 + "-" + player);
         }
 
         @Override

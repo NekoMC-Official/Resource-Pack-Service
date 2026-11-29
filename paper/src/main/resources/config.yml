@@ -63,6 +63,17 @@ delivery:
     egress-kbps: 0
     # 公网地址；填了就以它为准，适合放在反向代理后面
     public-url: ""
+    # 每玩家水印变体路径：仅在 delivery.watermark.mode=comment 时生效
+    variant-path: /pack/v/
+
+    # 每玩家水印：按 EOCD 注释写入不可见标识，配合 /rps who 追溯来源
+  watermark:
+    # off 关闭；comment 每个玩家拿到不同字节（会改变资源包 SHA-1）
+    mode: "off"
+    # 留空则自动生成 dataFolder/watermark.secret 并复用
+    secret: ""
+    # 台账 watermarks.tsv 的单文件上限，超过轮转为 .1
+    ledger-max-bytes: 8388608
 
 community:
   # 社区资源包目录：由发布包里的 community-packs.zip 解压得到

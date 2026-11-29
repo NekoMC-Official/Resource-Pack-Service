@@ -21,7 +21,7 @@ import moe.nekomc.resourcepack.pack.PackSnapshot
 class RpsCommand(private val plugin: CommandHost) {
 
     private val subcommands = listOf(
-        "status", "list", "build", "reload", "push", "check", "diff", "conflicts", "rejected", "community"
+        "status", "list", "build", "reload", "push", "check", "diff", "conflicts", "rejected", "community", "who"
     )
 
     private val statusTime: DateTimeFormatter =
@@ -58,6 +58,7 @@ class RpsCommand(private val plugin: CommandHost) {
             "conflicts" -> conflicts(sender, args)
             "rejected" -> rejected(sender, args)
             "community" -> community(sender, args)
+            "who" -> who(sender, args)
             else -> help(sender)
         }
         return true
@@ -174,7 +175,8 @@ class RpsCommand(private val plugin: CommandHost) {
         if (name == null) {
             val self = sender.playerId
             if (self != null) {
-                val pushed = delivery.push(self, force)
+                val sha1 = plugin.publisher()?.snapshot()?.sha1() ?: ""
+                val pushed = delivery.push(self, delivery.resolve(self, sha1), force)
                 if (pushed > 0) {
                     sender.sendMessage(PackMessages.ok("已为你重新加载资源包" + (if (force) "（强制）" else "")))
                 } else {
@@ -187,14 +189,15 @@ class RpsCommand(private val plugin: CommandHost) {
         val controller = publisher?.fanout()
         if (controller != null) {
             val all = plugin.onlinePlayers()
-            controller.enqueue(all.map { it.uniqueId() }, publisher?.snapshot()?.sha1() ?: "", false, force = true)
+            controller.enqueue(all.map { it.uniqueId() }, publisher.snapshot().sha1(), false, force = true)
             sender.sendMessage(
                 PackMessages.ok("已把 " + all.size + " 名在线玩家排入推送队列" + if (force) "（强制）" else "")
             )
             return
         }
+            val sha1 = plugin.publisher()?.snapshot()?.sha1() ?: ""
             for (player in plugin.onlinePlayers()) {
-                pushed += delivery.push(player.uniqueId(), force)
+                pushed += delivery.push(player.uniqueId(), delivery.resolve(player.uniqueId(), sha1), force)
             }
             sender.sendMessage(PackMessages.ok("已向 " + pushed + " 名在线玩家推送" + if (force) "（强制）" else ""))
             return
@@ -211,7 +214,8 @@ class RpsCommand(private val plugin: CommandHost) {
             sender.sendMessage(PackMessages.error("找不到在线玩家：" + name))
             return
         }
-        val pushed = delivery.push(target.uniqueId(), force)
+        val sha1 = plugin.publisher()?.snapshot()?.sha1() ?: ""
+        val pushed = delivery.push(target.uniqueId(), delivery.resolve(target.uniqueId(), sha1), force)
         if (pushed > 0) {
             sender.sendMessage(PackMessages.ok("已向 " + target.name() + " 推送" + if (force) "（强制）" else ""))
         } else {
@@ -410,6 +414,30 @@ class RpsCommand(private val plugin: CommandHost) {
         }
     }
 
+    private fun who(sender: CommandSenderRef, args: List<String>) {
+        if (args.size < 2 || args[1].isBlank()) {
+            sender.sendMessage(PackMessages.error("用法：/rps who <资源包 SHA-1>"))
+            return
+        }
+        val delivery = plugin.delivery()
+        val watermark = delivery?.watermark()
+        if (watermark == null || watermark.mode() == "off") {
+            sender.sendMessage(PackMessages.warn("没有开启 delivery.watermark.mode=comment"))
+            return
+        }
+        val found = watermark.lookup(args[1].trim())
+        if (found.isEmpty) {
+            sender.sendMessage(PackMessages.warn("台账里没有这个摘要；可能不是本服下发，或台账已轮转"))
+            return
+        }
+        val record = found.get()
+        sender.sendMessage(PackMessages.info("资源包来源"))
+        sender.sendMessage(PackMessages.field("摘要", record.sha1()))
+        sender.sendMessage(PackMessages.field("玩家", record.name() + " (" + record.player() + ")"))
+        sender.sendMessage(PackMessages.field("下发时间", statusTime.format(Instant.ofEpochMilli(record.at()))))
+        sender.sendMessage(PackMessages.field("基础包", record.baseSha1()))
+    }
+
     private fun help(sender: CommandSenderRef) {
         sender.sendMessage(PackMessages.info("/rps 命令"))
         val entries = listOf(
@@ -422,6 +450,7 @@ class RpsCommand(private val plugin: CommandHost) {
             "diff" to "对比本次与上次的条目差异",
             "conflicts" to "看材质、模型等资源冲突；all 查看全部",
             "rejected" to "看最近的玩家资源包状态；可带条数",
+            "who" to "按资源包 SHA-1 查是发给哪个玩家的",
             "community" to "社区包远程索引；update 立即检查"
         )
         for ((sub, description) in entries) {
@@ -440,6 +469,9 @@ class RpsCommand(private val plugin: CommandHost) {
         }
         if (sub == "rejected") {
             return sender.hasPermission("rps.status") || sender.hasPermission("rps.admin")
+        }
+        if (sub == "who") {
+            return sender.hasPermission("rps.who") || sender.hasPermission("rps.admin")
         }
         return sub == "help" || sender.hasPermission("rps." + sub) || sender.hasPermission("rps.admin")
     }

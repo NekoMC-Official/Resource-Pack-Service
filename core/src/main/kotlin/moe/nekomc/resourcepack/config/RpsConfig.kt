@@ -38,6 +38,10 @@ class RpsConfig private constructor(
     private val httpPublicUrl: String,
     private val httpMaxConcurrent: Int,
     private val httpEgressKbps: Int,
+    private val httpVariantPath: String,
+    private val watermarkModeName: String,
+    private val watermarkSecretText: String,
+    private val watermarkLedgerBytes: Long,
     private val fanoutMaxConcurrent: Int,
     private val fanoutJitterMs: Int,
     private val fanoutRetry: Int,
@@ -128,6 +132,14 @@ class RpsConfig private constructor(
 
     /** HTTP 出口全局限速（KB/s）；0 表示不限。 */
     fun deliveryHttpEgressKbps(): Int = httpEgressKbps
+
+    fun deliveryHttpVariantPath(): String = httpVariantPath
+
+    fun deliveryWatermarkMode(): String = watermarkModeName
+
+    fun deliveryWatermarkSecret(): String = watermarkSecretText
+
+    fun deliveryWatermarkLedgerBytes(): Long = watermarkLedgerBytes
 
     /** 同时处于下载中的玩家上限（fanout 并发窗口）。 */
     fun deliveryFanoutMaxConcurrent(): Int = fanoutMaxConcurrent
@@ -247,12 +259,34 @@ class RpsConfig private constructor(
 
             val protectModeRaw =
                 (config.getString("merge.protect.mode", "off") ?: "off").trim().lowercase()
+            val watermarkModeRaw =
+                (config.getString("delivery.watermark.mode", "off") ?: "off").trim().lowercase()
+            val watermarkMode =
+                if (watermarkModeRaw == "off" || watermarkModeRaw == "comment") watermarkModeRaw
+                else {
+                    LOGGER.warning("delivery.watermark.mode=$watermarkModeRaw 不是 off/comment，按 off 处理")
+                    "off"
+                }
+            val watermarkLedger = config.getLong("delivery.watermark.ledger-max-bytes", 8_388_608L)
+                .coerceIn(1024L, 1_073_741_824L)
+
             val protectMode =
                 if (protectModeRaw == "off" || protectModeRaw == "light") protectModeRaw
                 else {
                     LOGGER.warning("merge.protect.mode=$protectModeRaw 不是 off/light，按 off 处理")
                     "off"
                 }
+
+            val httpPath = (config.getString("delivery.http.path", "/pack/merged.zip") ?: "/pack/merged.zip")
+                .trim().ifBlank { "/pack/merged.zip" }
+            var variantPath = (config.getString("delivery.http.variant-path", "/pack/v/") ?: "/pack/v/").trim()
+            if (!variantPath.startsWith("/") || variantPath == "/" || variantPath == httpPath) {
+                LOGGER.warning("delivery.http.variant-path=$variantPath 无效，回退 /pack/v/")
+                variantPath = "/pack/v/"
+            }
+            if (!variantPath.endsWith("/")) {
+                variantPath += "/"
+            }
 
             return RpsConfig(
                 requiredFlag = requiredFlagValue,
@@ -277,10 +311,14 @@ class RpsConfig private constructor(
                 httpOn = config.getBoolean("delivery.http.enabled", true),
                 httpBindAddress = config.getString("delivery.http.bind", "0.0.0.0") ?: "0.0.0.0",
                 httpPortNumber = config.getInt("delivery.http.port", 25580).coerceIn(0, 65535),
-                httpUrlPath = config.getString("delivery.http.path", "/pack/merged.zip") ?: "/pack/merged.zip",
+                httpUrlPath = httpPath,
                 httpPublicUrl = (config.getString("delivery.http.public-url", "") ?: "").trim(),
                 httpMaxConcurrent = config.getInt("delivery.http.max-concurrent", 64).coerceIn(1, 256),
                 httpEgressKbps = config.getInt("delivery.http.egress-kbps", 0).coerceIn(0, 10_000_000),
+                httpVariantPath = variantPath,
+                watermarkModeName = watermarkMode,
+                watermarkSecretText = (config.getString("delivery.watermark.secret", "") ?: "").trim(),
+                watermarkLedgerBytes = watermarkLedger,
             fanoutMaxConcurrent = config.getInt("delivery.fanout.max-concurrent", 64).coerceIn(1, 1024),
             fanoutJitterMs = config.getInt("delivery.fanout.jitter-ms", 1500).coerceIn(0, 10_000),
             fanoutRetry = config.getInt("delivery.fanout.retry", 1).coerceIn(0, 3),

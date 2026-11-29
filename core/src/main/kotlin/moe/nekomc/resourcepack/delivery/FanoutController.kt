@@ -45,6 +45,7 @@ class FanoutController @JvmOverloads constructor(
     private data class Task(
         val player: UUID,
         val sha1: String,
+        val url: String,
         val attempts: Int,
         val readyAt: Long,
         val seq: Long,
@@ -54,6 +55,7 @@ class FanoutController @JvmOverloads constructor(
 
     private class Inflight(
         val sha1: String,
+        val url: String,
         val at: Long,
         val attempts: Int,
         val force: Boolean,
@@ -111,26 +113,27 @@ class FanoutController @JvmOverloads constructor(
             }
             ensureTicker()
             for (player in players) {
+                val resolved = delivery.resolve(player, target)
+                val resolvedSha1 = resolved.sha1()
                 val current = inflight[player]
-                if (current != null && (target.isEmpty() || current.sha1 == target)) {
+                if (current != null && (resolvedSha1.isEmpty() || current.sha1 == resolvedSha1)) {
                     dropped++
                     continue
                 }
-                if (!force && target.isNotEmpty() && delivery.loadedSha1(player) == target) {
+                if (!force && resolvedSha1.isNotEmpty() && delivery.loadedSha1(player) == resolvedSha1) {
                     dropped++
                     continue
                 }
                 val previous = pending[player]
-                if (previous != null && previous.sha1 == target) {
+                if (previous != null && previous.sha1 == resolvedSha1) {
                     dropped++
                     continue
                 }
                 if (previous != null) {
-                    // 换代：旧任务被新任务替换；队列里的旧项在派发时按 seq 识别并丢掉。
                     dropped++
                 }
                 val readyAt = if (join) now + ThreadLocalRandom.current().nextLong(jitterMs + 1L) else now
-                val task = Task(player, target, 0, readyAt, seq++, force, join)
+                val task = Task(player, resolvedSha1, resolved.url(), 0, readyAt, seq++, force, join)
                 pending[player] = task
                 if (join) {
                     joinQueue.add(task)
@@ -179,7 +182,7 @@ class FanoutController @JvmOverloads constructor(
                         return
                     }
                     if (current.attempts < retryLimit && !closed) {
-                        val retry = Task(player, retrySha1, current.attempts + 1, now + retryDelayMs, seq++, current.force, current.join)
+                        val retry = Task(player, retrySha1, current.url, current.attempts + 1, now + retryDelayMs, seq++, current.force, current.join)
                         pending[player] = retry
                         retried++
                         if (retry.join) joinQueue.add(retry) else broadcastQueue.add(retry)
@@ -261,7 +264,7 @@ class FanoutController @JvmOverloads constructor(
                     continue
                 }
                 pending.remove(head.player)
-                inflight[head.player] = Inflight(head.sha1, now, head.attempts, head.force, head.join)
+                inflight[head.player] = Inflight(head.sha1, head.url, now, head.attempts, head.force, head.join)
                     due.add(head)
                 }
                 windowPushes += due.size
@@ -272,7 +275,7 @@ class FanoutController @JvmOverloads constructor(
                     break
                 }
                 val accepted = try {
-                    delivery.push(task.player, task.sha1, task.force)
+                    delivery.push(task.player, PackTarget(task.url, task.sha1), task.force)
                 } catch (error: Throwable) {
                     logger.warning("推送失败：" + (error.message ?: error.javaClass.simpleName))
                     0

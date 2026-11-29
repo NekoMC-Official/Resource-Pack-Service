@@ -30,6 +30,7 @@ import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
+import moe.nekomc.resourcepack.delivery.WatermarkService;
 import moe.nekomc.resourcepack.delivery.PackPusher;
 import moe.nekomc.resourcepack.pack.Host;
 import moe.nekomc.resourcepack.pack.HostStatus;
@@ -234,6 +235,15 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
         if (server == null && config.deliveryPublicUrl().isBlank()) {
             getLogger().severe("self 模式需要 HTTP 出口或手工设置 delivery.http.public-url");
         }
+        WatermarkService watermark = new WatermarkService(
+                getDataFolder().toPath(),
+                config.deliveryWatermarkMode(),
+                config.deliveryWatermarkSecret(),
+                config.deliveryWatermarkLedgerBytes(),
+                getLogger());
+        if (server != null) {
+            server.setWatermark(watermark, config.deliveryHttpVariantPath());
+        }
         PackPusher pusher = new PackPusher(
                 this, server,
                 config.deliveryJoinDelayTicks(),
@@ -242,6 +252,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
                 config.announceRequired(),
                 config.prompt(),
                 config.rejectMessage());
+        pusher.setWatermark(watermark);
         delivery = pusher;
         getServer().getPluginManager().registerEvents(pusher, this);
     }

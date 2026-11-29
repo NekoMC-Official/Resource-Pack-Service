@@ -234,10 +234,14 @@ community:
 | `delivery.http.enabled` | `true` | 是否启动内置 HTTP 出口 |
 | `delivery.http.bind` | `0.0.0.0` | 监听地址 |
 | `delivery.http.port` | `25580` | 监听端口；`0` 表示随机端口（启动日志会打印实际值） |
-| `delivery.http.path` | `/pack/merged.zip` | 固定下载路径 |
+| `delivery.http.path` | `/pack/merged.zip` | 基础下载路径；开启水印后不再对外 |
+| `delivery.http.variant-path` | `/pack/v/` | 按玩家变体的路径前缀，后接变体 SHA-1 |
 | `delivery.http.public-url` | 空 | 完整公网地址；填了优先使用 |
 | `delivery.http.max-concurrent` | `64` | 同时在途的下载上限，1–256；占满时新请求直接 503 + `Retry-After: 1` |
 | `delivery.http.egress-kbps` | `0` | 出口全局限速（KB/s），0–10000000；0 表示不限，开启后在途超时放宽到 1 小时 |
+| `delivery.watermark.mode` | `off` | `off` 或 `comment`；开启后每个玩家拿到带 EOCD 注释的独立变体 |
+| `delivery.watermark.secret` | 空 | HMAC 密钥；留空自动生成 `watermark.secret` |
+| `delivery.watermark.ledger-max-bytes` | `8388608` | 台账大小上限，超过后轮转为 `.1`，最小 1024 |
 | `watch.enabled` | `true` | 是否轮询来源文件 |
 | `watch.interval-seconds` | `60` | 轮询间隔，最小 5 |
 | `push.mode` | `notify` | 内容变化后：`none` 只落盘 / `notify` 提示玩家 / `force` 强制重推 |
@@ -248,6 +252,8 @@ community:
 `delivery.fanout.*` 作用于进服推送、内容变化后的批量推送，以及 `/rps push` 的全体路径（含控制台无参形式）：
 普通推送会跳过已加载同一 SHA-1 的玩家，退服立即释放窗口，在途超过 120 秒记为失败；
 `push.mode: force` 与手动全体推送传空 SHA-1，不跳过已加载玩家。`/rps push <玩家>` 单人推送仍直接发包。
+
+开启 `delivery.watermark.mode: comment` 后，所有推送路径都先解析出该玩家的变体地址再下发，基础路径返回 404；关闭时走原来的单包地址，字节与开销都不变。
 
 ### `provider.required` 的作用范围
 
@@ -279,6 +285,7 @@ community:
 | `/rps diff` | 对比本次与上次的条目差异 | `rps.diff` |
 | `/rps conflicts` | 看材质、模型、方块状态等冲突；`all` 查看语言、声音、字体、图集 | `rps.use` |
 | `/rps rejected [条数]` | 最近的玩家资源包状态（谁、何时、状态、sha1 前 8 位） | `rps.status` |
+| `/rps who <sha1>` | 按资源包 SHA-1 反查是发给哪个玩家的 | `rps.admin` |
 | `/rps community` | 查看社区目录、已纳入数量与远程索引状态 | `rps.community` |
 | `/rps community update` | 立即拉取一次远程索引并按需下载 | `rps.community` |
 
@@ -426,8 +433,8 @@ Minecraft 原版协议没有资源包增量下载：客户端只会对整包发�
 
 ## 内置下发
 
-- `PackHttpServer` 只服务一个固定路径，支持 `ETag` 与 `304 Not Modified`；
-  其它路径 404，非 GET/HEAD 405。下载占槽受 `delivery.http.max-concurrent` 约束，
+- `PackHttpServer` 服务基础路径或按玩家变体路径，支持 `ETag` 与 `304 Not Modified`；
+  其它路径 404，非 GET/HEAD 405。开启水印后基础路径也返回 404，只发变体。下载占槽受 `delivery.http.max-concurrent` 约束，
   线程池窗口与有界队列分离，超载直接拒绝连接而不是无限排队。
 - `PackPusher` 监听 `PlayerJoinEvent`，按 `delivery.join-delay-ticks` 在该玩家的
   Folia 实体调度器上调用 `setResourcePack`；sha1 为空时走 3 参重载，避免空哈希。
@@ -442,6 +449,23 @@ Minecraft 原版协议没有资源包增量下载：客户端只会对整包发�
 `Player#setResourcePack`，后发者会覆盖前一个包——这是客户端行为，服务端无法仲裁。
 `/rps check` 会扫描 Paper 的 `plugins/*/config.yml` 与 Fabric 的 `config/*.toml`
 里疑似 `resource-pack` / `pack-url` / `send-on-join` 的配置并给出警告。
+
+### 按玩家水印（可选）
+
+```yaml
+delivery:
+  watermark:
+    mode: comment      # off 或 comment
+    secret: ""         # 留空自动生成，换密钥后旧变体无法重算
+    ledger-max-bytes: 8388608
+  http:
+    variant-path: /pack/v/
+```
+
+开启后每个玩家拿到的 zip 只在 EOCD 注释上不同：32 字节里带 UUID 哈希与 HMAC。
+变体不落盘，下载时流式拼出来；SHA-1 靠前缀摘要 clone 计算，每个玩家 O(1)。
+台账写在 `plugins/ResourcePackService/watermarks.tsv`，用 `/rps who <sha1>` 反查。
+它证明「服务端发过这份字节」，不是防破解，也不阻止拿到地址的人下载。
 
 ## 社区资源包与受控发行
 

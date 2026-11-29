@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.WritableByteChannel;
@@ -63,6 +64,8 @@ public final class PackHttpServer implements AutoCloseable {
     private volatile EtagEntry etagEntry = new EtagEntry("", "");
     private volatile String publishedSha1 = "";
     private volatile String lastUrl = "";
+    private volatile WatermarkService watermark;
+    private volatile String variantPath = "/pack/v/";
 
     /** 摘要缓存的键值对：一起替换，读者不会看到「新 key + 旧 value」。 */
     private record EtagEntry(String key, String value) {
@@ -120,7 +123,17 @@ public final class PackHttpServer implements AutoCloseable {
         try {
             created = HttpServer.create(new InetSocketAddress(bind, configuredPort), 0);
             created.setExecutor(pool);
-            created.createContext("/", this::handle);
+            created.createContext("/", exchange -> {
+            try {
+                handle(exchange);
+            } catch (IOException error) {
+                LOGGER.log(java.util.logging.Level.FINE, "资源包请求提前中断", error);
+                throw error;
+            } catch (RuntimeException error) {
+                LOGGER.log(java.util.logging.Level.SEVERE, "处理资源包请求失败", error);
+                throw error;
+            }
+        });
             created.start();
         } catch (IOException error) {
             if (created != null) {
@@ -140,11 +153,81 @@ public final class PackHttpServer implements AutoCloseable {
         this.actualPort = created.getAddress().getPort();
     }
 
+    /** 设置水印服务与变体路径；传 null 关闭变体路由。 */
+    public void setWatermark(WatermarkService service, String path) {
+        this.watermark = service;
+        String normalized = path == null ? "/pack/v/" : path.trim();
+        if (normalized.isEmpty()) {
+            normalized = "/pack/v/";
+        }
+        if (!normalized.startsWith("/")) {
+            normalized = "/" + normalized;
+        }
+        if (!normalized.endsWith("/")) {
+            normalized = normalized + "/";
+        }
+        this.variantPath = normalized;
+        if (service != null && !publishedSha1.isEmpty() && zipFile != null) {
+            service.reset(zipFile, publishedSha1);
+        }
+    }
+
+    public WatermarkService watermark() {
+        return watermark;
+    }
+
+    public String variantPath() {
+        return variantPath;
+    }
+
+    /** 生成某个变体的绝对地址；baseUrl 为空时退回相对路径。 */
+    public String variantUrl(String sha1) {
+        String path = variantPath + (sha1 == null ? "" : sha1);
+        String base = lastUrl;
+        if (base == null || base.isBlank()) {
+            return path;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(base);
+            if (uri.getScheme() != null && uri.getAuthority() != null) {
+                String prefix = "";
+                String publicPath = uri.getPath();
+                if (publicPath != null && urlPath != null && publicPath.endsWith(urlPath)) {
+                    prefix = publicPath.substring(0, publicPath.length() - urlPath.length());
+                }
+                if ("/".equals(prefix)) {
+                    prefix = "";
+                }
+                String full = prefix + (path.startsWith("/") ? path : "/" + path);
+                return uri.getScheme() + "://" + uri.getAuthority() + full;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // 配置里的 public-url 不是合法 URI 时按相对路径下发
+        }
+        return path;
+    }
+
+    private boolean isVariantPath(String path) {
+        return path != null && path.startsWith(variantPath) && path.length() > variantPath.length();
+    }
+
     private void handle(HttpExchange exchange) throws IOException {
         try (exchange) {
             String method = exchange.getRequestMethod();
             String rawPath = exchange.getRequestURI().getRawPath();
-            if (!urlPath.equals(rawPath)) {
+            WatermarkService service = watermark;
+            boolean watermarked = service != null && service.enabled();
+            boolean variantRequest = watermarked && isVariantPath(rawPath);
+            String variantSha1 = variantRequest ? rawPath.substring(variantPath.length()) : "";
+            if (variantRequest && (variantSha1.isEmpty() || variantSha1.indexOf('/') >= 0)) {
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
+            if (!variantRequest && !urlPath.equals(rawPath)) {
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
+            if (!variantRequest && watermarked) {
                 exchange.sendResponseHeaders(404, -1);
                 return;
             }
@@ -158,7 +241,21 @@ public final class PackHttpServer implements AutoCloseable {
                 exchange.sendResponseHeaders(404, -1);
                 return;
             }
-            String current = etagFor(file);
+            WatermarkService.Variant variant = null;
+            long size;
+            String current;
+            if (variantRequest) {
+                variant = service.find(variantSha1);
+                if (variant == null) {
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                size = variant.baseSize() + variant.comment().length;
+                current = Sha1Hex.quote(variant.sha1());
+            } else {
+                size = Files.size(file);
+                current = etagFor(file);
+            }
             if (!current.isEmpty()) {
                 exchange.getResponseHeaders().set("ETag", current);
             }
@@ -169,16 +266,13 @@ public final class PackHttpServer implements AutoCloseable {
                 exchange.sendResponseHeaders(304, -1);
                 return;
             }
-            // 并发窗口兜底：拿不到槽位直接 503，让客户端稍后重试，避免线程池与出口带宽一起被拖死。
             if (!acquireSlot()) {
                 exchange.getResponseHeaders().set("Retry-After", "1");
                 exchange.sendResponseHeaders(503, -1);
                 return;
             }
             try {
-                // 用同一个句柄取长度并输出：合成换包时也不会把新文件多写或少写到已经声明的长度之外。
                 try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
-                    long size = channel.size();
                     exchange.getResponseHeaders().set("Content-Type", "application/zip");
                     if ("HEAD".equals(method)) {
                         exchange.getResponseHeaders().set("Content-Length", Long.toString(size));
@@ -188,32 +282,46 @@ public final class PackHttpServer implements AutoCloseable {
                     exchange.sendResponseHeaders(200, size);
                     try (OutputStream out = exchange.getResponseBody()) {
                         WritableByteChannel target = Channels.newChannel(out);
-                        long position = 0;
-                        while (position < size) {
-                            int want = (int) Math.min((long) TRANSFER_CHUNK, size - position);
-                            egress.acquire(want);
-                            long moved;
-                            try {
-                                moved = channel.transferTo(position, want, target);
-                            } catch (IOException error) {
-                                // transferTo 抛错时不知道已写出多少，按整块退：最多多退一个块，
-                                // 方向偏保守（放宽限速），不会超出端口带宽。
-                                egress.refund(want);
-                                throw error;
-                            }
-                            if (moved <= 0) {
-                                egress.refund(want);
-                                LOGGER.fine("客户端提前关闭，剩余 " + (size - position) + " 字节未发送");
-                                break;
-                            }
-                            egress.refund(want - (int) moved);
-                            position += moved;
+                        if (variant == null) {
+                            writeRange(channel, target, 0L, size);
+                        } else {
+                            long prefix = variant.baseSize() - 2L;
+                            writeRange(channel, target, 0L, prefix);
+                            byte[] comment = variant.comment();
+                            byte[] tail = new byte[2 + comment.length];
+                            tail[0] = (byte) (comment.length & 0xFF);
+                            tail[1] = (byte) ((comment.length >>> 8) & 0xFF);
+                            System.arraycopy(comment, 0, tail, 2, comment.length);
+                            egress.acquire(tail.length);
+                            target.write(ByteBuffer.wrap(tail));
                         }
                     }
                 }
             } finally {
                 slots.release();
             }
+        }
+    }
+
+    private void writeRange(FileChannel channel, WritableByteChannel target, long position, long length) throws IOException {
+        long end = position + length;
+        while (position < end) {
+            int want = (int) Math.min((long) TRANSFER_CHUNK, end - position);
+            egress.acquire(want);
+            long moved;
+            try {
+                moved = channel.transferTo(position, want, target);
+            } catch (IOException error) {
+                egress.refund(want);
+                throw error;
+            }
+            if (moved <= 0) {
+                egress.refund(want);
+                LOGGER.fine("客户端提前关闭，剩余 " + (end - position) + " 字节未发送");
+                return;
+            }
+            egress.refund(want - (int) moved);
+            position += moved;
         }
     }
 
@@ -372,6 +480,10 @@ public final class PackHttpServer implements AutoCloseable {
             }
         }
         this.etagEntry = seeded;
+        WatermarkService service = this.watermark;
+        if (service != null && zipFile != null) {
+            service.reset(zipFile, this.publishedSha1);
+        }
     }
 
     /** 实际监听的端口；未启动时为 -1。 */

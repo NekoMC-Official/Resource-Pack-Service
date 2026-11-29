@@ -22,6 +22,7 @@ import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
+import moe.nekomc.resourcepack.delivery.WatermarkService;
 import moe.nekomc.resourcepack.pack.CommunityUpdater;
 import moe.nekomc.resourcepack.pack.PackHost;
 import moe.nekomc.resourcepack.pack.PackPublisher;
@@ -309,7 +310,16 @@ public final class FabricPlatform implements PackHost, CommandHost {
         if (next == null && snapshot.deliveryPublicUrl().isBlank()) {
             logger.severe("[ResourcePackService] 没有可用的下载地址：请开启 delivery.http.enabled 或填 delivery.http.public-url");
         }
-        this.delivery = new FabricPackDelivery(
+        WatermarkService watermark = new WatermarkService(
+            dataFolder(),
+            snapshot.deliveryWatermarkMode(),
+            snapshot.deliveryWatermarkSecret(),
+            snapshot.deliveryWatermarkLedgerBytes(),
+            logger);
+        if (next != null) {
+            next.setWatermark(watermark, snapshot.deliveryHttpVariantPath());
+        }
+        FabricPackDelivery created = new FabricPackDelivery(
             this,
             next,
             snapshot.deliveryJoinDelayTicks(),
@@ -318,6 +328,8 @@ public final class FabricPlatform implements PackHost, CommandHost {
             snapshot.announceRequired(),
             snapshot.prompt(),
             snapshot.rejectMessage());
+        created.setWatermark(watermark);
+        this.delivery = created;
     }
 
     private void stopDelivery() {

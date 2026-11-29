@@ -44,6 +44,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
     private final String rejectMessage;
 
     private final DeliveryStatusStore statuses = new DeliveryStatusStore();
+    private volatile WatermarkService watermark;
     private final ConcurrentHashMap<UUID, String> pushedSha1 = new ConcurrentHashMap<>();
 
     private volatile String lastUrl = "";
@@ -145,7 +146,44 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         return push(player, "", force);
     }
 
-    /** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
+        public void setWatermark(WatermarkService service) {
+        this.watermark = service;
+    }
+
+    @Override
+    public WatermarkService watermark() {
+        return watermark;
+    }
+
+    @Override
+    public PackTarget resolve(UUID player, String sha1) {
+        WatermarkService service = watermark;
+        String target = sha1 == null ? "" : sha1.trim();
+        if (service == null || !service.enabled() || target.isEmpty() || server == null) {
+            return PackDelivery.super.resolve(player, target);
+        }
+        Player online = Bukkit.getPlayer(player);
+        String name = online == null ? "" : online.getName();
+        WatermarkService.Variant variant = service.variantFor(player, name);
+        if (variant == null) {
+            return PackDelivery.super.resolve(player, target);
+        }
+        return new PackTarget(server.variantUrl(variant.sha1()), variant.sha1());
+    }
+
+    @Override
+    public int push(UUID player, PackTarget target, boolean force) {
+        if (target == null) {
+            return 0;
+        }
+        if (target.url() == null || target.url().isBlank()) {
+            return 0;
+        }
+        return send(player, target.url(), target.sha1() == null ? "" : target.sha1(), force);
+    }
+
+
+/** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
     @Override
     public int push(UUID player, String sha1Override, boolean force) {
         if (player == null) {
@@ -155,21 +193,29 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         if (online == null || !online.isOnline()) {
             return 0;
         }
-        String url = lastUrl;
         String sha1 = sha1Override == null || sha1Override.isBlank() ? lastSha1 : sha1Override;
-        if (url.isBlank()) {
+        if (sha1 == null || sha1.isBlank()) {
             var publisher = plugin.publisher();
             PackSnapshot snapshot = publisher == null ? null : publisher.snapshot();
             if (snapshot != null) {
-                url = snapshot.url();
                 sha1 = snapshot.sha1();
             }
         }
-        if (url == null || url.isBlank()) {
+        if (sha1 == null || sha1.isBlank()) {
             return 0;
         }
-        String target = url;
-        String targetSha1 = sha1 == null ? "" : sha1;
+        PackTarget target = resolve(player, sha1);
+        if (target == null || target.url() == null || target.url().isBlank()) {
+            return 0;
+        }
+        return send(player, target.url(), target.sha1(), force);
+    }
+
+    private int send(UUID player, String target, String targetSha1, boolean force) {
+        Player online = Bukkit.getPlayer(player);
+        if (online == null || !online.isOnline()) {
+            return 0;
+        }
         byte[] hash = Sha1Hex.toBytes(targetSha1);
         // provider.announce-required 决定是否把“必需”标记交给客户端：
         //   false（默认）——客户端只当可选包（Yes/No），拒绝后由服务端按 provider.required 断开，
@@ -180,6 +226,10 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         String hint = prompt;
         online.getScheduler().execute(plugin, () -> {
             if (online.isOnline()) {
+                WatermarkService service = watermark;
+                if (service != null) {
+                    service.record(player, online.getName(), targetSha1);
+                }
                 if (hash.length == 0) {
                     online.setResourcePack(target, hint, needed);
                 } else {

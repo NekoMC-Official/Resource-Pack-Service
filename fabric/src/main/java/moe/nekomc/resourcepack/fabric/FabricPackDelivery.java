@@ -11,6 +11,8 @@ import moe.nekomc.resourcepack.config.RpsConfig;
 import moe.nekomc.resourcepack.delivery.DeliveryStatusStore;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
+import moe.nekomc.resourcepack.delivery.PackTarget;
+import moe.nekomc.resourcepack.delivery.WatermarkService;
 import moe.nekomc.resourcepack.pack.PackSnapshot;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
 import net.minecraft.network.protocol.common.ServerboundResourcePackPacket;
@@ -37,6 +39,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     private final String prompt;
     private final String rejectMessage;
     private final DeliveryStatusStore statuses = new DeliveryStatusStore();
+    private volatile WatermarkService watermark;
     private final ConcurrentHashMap<UUID, String> pushedSha1 = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, UUID> lastPushId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, String> lastSha1ByPlayer = new ConcurrentHashMap<>();
@@ -158,27 +161,68 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         return push(playerId, "", force);
     }
 
-    /** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
+        public void setWatermark(WatermarkService service) {
+        this.watermark = service;
+    }
+
+    @Override
+    public WatermarkService watermark() {
+        return watermark;
+    }
+
+    @Override
+    public PackTarget resolve(UUID playerId, String sha1) {
+        WatermarkService service = watermark;
+        String target = sha1 == null ? "" : sha1.trim();
+        if (service == null || !service.enabled() || target.isEmpty() || server == null) {
+            return PackDelivery.super.resolve(playerId, target);
+        }
+        ServerPlayer online = platform.player(playerId);
+        String name = online == null ? "" : online.getGameProfile().name();
+        WatermarkService.Variant variant = service.variantFor(playerId, name);
+        if (variant == null) {
+            return PackDelivery.super.resolve(playerId, target);
+        }
+        return new PackTarget(server.variantUrl(variant.sha1()), variant.sha1());
+    }
+
+    @Override
+    public int push(UUID playerId, PackTarget target, boolean force) {
+        if (target == null) {
+            return 0;
+        }
+        if (target.url() == null || target.url().isBlank()) {
+            return 0;
+        }
+        return send(playerId, target.url(), target.sha1() == null ? "" : target.sha1(), force);
+    }
+
+
+/** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
     @Override
     public int push(UUID playerId, String sha1Override, boolean force) {
         if (playerId == null || closed) {
             return 0;
         }
-        String url = lastUrl;
         String sha1 = sha1Override == null || sha1Override.isBlank() ? lastSha1 : sha1Override;
-        if (url.isBlank()) {
+        if (sha1 == null || sha1.isBlank()) {
             var publisher = platform.publisher();
             PackSnapshot snapshot = publisher == null ? null : publisher.snapshot();
             if (snapshot != null) {
-                url = snapshot.url();
                 sha1 = snapshot.sha1();
             }
         }
-        if (url == null || url.isBlank()) {
+        if (sha1 == null || sha1.isBlank()) {
             return 0;
         }
-        String target = url;
-        String targetSha1 = sha1 == null ? "" : sha1;
+        PackTarget target = resolve(playerId, sha1);
+        if (target == null || target.url() == null || target.url().isBlank()) {
+            return 0;
+        }
+        return send(playerId, target.url(), target.sha1(), force);
+    }
+
+    private int send(UUID playerId, String target, String targetSha1, boolean force) {
         Optional<net.minecraft.network.chat.Component> hint =
             prompt.isBlank() ? Optional.empty() : Optional.of(MiniMessages.parse(prompt));
         boolean needed = announceRequired;
@@ -193,6 +237,10 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
                 }
                 return;
             }
+                WatermarkService service = watermark;
+                if (service != null) {
+                    service.record(playerId, online.getGameProfile().name(), targetSha1);
+                }
             platform.logger().info(LOG_PREFIX + "向玩家 " + online.getGameProfile().name() + " 推送资源包（必装提示=" + needed + "）：" + target);
             online.connection.send(new ClientboundResourcePackPushPacket(
                 pushId, target, targetSha1, needed, hint));

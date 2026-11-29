@@ -311,6 +311,7 @@ class PackPublisher(private val plugin: PackHost) {
             "none" -> return
             "force" -> {
                 val targets = plugin.onlinePlayers().map { it.uniqueId() }
+                val sha1 = result.sha1()
                 val controller = fanout()
                 if (controller != null) {
                 // force 不看客户端已加载状态；摘要仍传当前包，便于回执配对。
@@ -319,7 +320,7 @@ class PackPublisher(private val plugin: PackHost) {
                 } else {
                     var pushed = 0
                     for (id in targets) {
-                        pushed += delivery.push(id, true)
+                        pushed += delivery.push(id, delivery.resolve(id, sha1), true)
                     }
                     plugin.logger().info("按 force 重推给 " + pushed + " 名玩家")
                 }

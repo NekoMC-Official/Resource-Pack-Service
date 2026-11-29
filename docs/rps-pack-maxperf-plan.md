@@ -1360,3 +1360,45 @@ writer 的两条直拷循环、jsonmerge 的两遍树、RawSlice 的 Arc<AtomicU
 - Rust：59 项全绿（lib 7 + mcmeta 2 + merge 27 + scan 9 + serve 2 + writer 12）；新增 serve_reports_invalid_frame_length_and_exits_nonzero。
 - JVM：core 21 个套件 / 120 项，设 RPS_PACK_BIN 后 0 跳过；新增 publishedSha1SeedsEtagCache、recentKeepsRecordOrderNewestFirst、quitDropsQueuedTaskOnNextTick，分别锁住 ETag 种入、状态历史顺序与下线后的队列清理。
 - 构建与体积：BUILD SUCCESSFUL；jar 守卫 Paper 2,641,466 B ≤ 2,750,000、Fabric 2,789,157 B ≤ 2,900,000（以 tools/check_jar_size.py 输出为准，构建更新后可能小幅漂移）。
+
+## 43. 按玩家水印（2026-11-29）
+
+### 43.1 目标与边界
+
+服务端能控制的只有下载 URL 和发出去的字节。按玩家水印解决的是「这个包当初发给了谁」，不是防破解：拿到变体地址的人仍然可以下载，客户端也可以改包。默认关闭，关闭时不读台账、不创建 secret、不下发变体，字节与性能跟没有这个功能完全一致。
+
+### 43.2 协议
+
+- 变体 = 基础 zip 去掉末尾 2 字节的 EOCD comment length，再追加 LE16(32) 与 32 字节 comment。变体大小 = 基础包大小 + 32。
+- comment 布局：version(1) + uuidHash(8) + mac(23)。uuidHash = HMAC-SHA256(secret, "id|" + UUID) 前 8 字节；mac = HMAC-SHA256(secret, "issue|" + baseSha1 + "|" + UUID + "|1|" + hex(uuidHash)) 前 23 字节。
+- 变体 SHA-1 不重算整包：WatermarkService 在 reset 时缓存基础包前缀的 MessageDigest，每个玩家 clone 后只 update 那 34 字节，O(1)。
+- 变体不落盘。HTTP 出口先流式发送 baseSize-2 字节，再发 2 字节长度与 comment；ETag 直接用变体 SHA-1。
+
+### 43.3 台账与 secret
+
+- 台账 dataFolder/watermarks.tsv，列为 sha1、uuid、base64url(name)、at、baseSha1；每次下发追加一行，超过 delivery.watermark.ledger-max-bytes 先轮转为 .1，最多加载 100000 行。
+- delivery.watermark.secret 更换后，旧变体无法再被当前密钥验证，需要重新下发；重启后只按台账里的 sha1 查，不重算 MAC。台账超过 ledger-max-bytes 轮转为 .1 后，重启只读主文件，被轮转的记录不再可查。
+- 台账是「谁收到过」的唯一记录；删除或轮转掉的行无法恢复。
+
+### 43.4 开关与路径
+
+- delivery.watermark.mode: off（默认）或 comment；非法值告警后按 off。
+- delivery.http.variant-path 默认 /pack/v/。开启水印后基础路径故意返回 404，客户端只会拿到 /pack/v/<variantSha1>；未知摘要 404，HEAD 与 304 正常。
+- 与 merge.protect.mode 独立：结构混淆改的是 zip 结构，水印改的是 EOCD 注释。两者可以同时开。
+
+### 43.5 命令
+
+/rps who <资源包 SHA-1>，仅 rps.admin。命中输出摘要、玩家名与 UUID、下发时间、基础包摘要；台账没有时提示可能不是本服下发或已轮转。
+
+### 43.6 性能与验证
+
+- off：零额外计算，零文件。on：每个玩家一次 SHA-1 clone、两次 HMAC-SHA256、一行台账追加；没有整包复制，也没有变体文件。
+- Rust 59 项全绿；core 23 个测试类 / 132 项，设 RPS_PACK_BIN 后 0 跳过；新增 WatermarkServiceTest 6 项、PackHttpServerWatermarkTest 4 项、FanoutControllerTest 1 项。
+- jar 守卫通过：Paper 2,659,301 B ≤ 2,750,000、Fabric 2,806,188 B ≤ 2,900,000。
+
+### 43.7 局限
+
+- 不是访问控制：拿到变体地址即可下载；地址里的摘要本身不携带玩家信息，需要台账反查。
+- 客户端可以替换资源包内容；水印只能证明「服务端发过这份字节」，不能证明客户端实际用了哪份。
+- secret 泄露后 comment 可伪造；台账被删后无法追溯。需要更强追溯时应在反向代理层记录 URL 与账号的对应关系。
+- 基础包在发布期间被替换后，旧变体在 reset 前会因基础文件大小或时间戳不匹配返回 404，不会按旧的 EOCD 尾偏移发送错位字节。
