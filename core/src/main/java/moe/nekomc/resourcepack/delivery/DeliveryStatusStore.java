@@ -1,10 +1,11 @@
 package moe.nekomc.resourcepack.delivery;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import moe.nekomc.resourcepack.api.PackStatus;
 
 /**
@@ -17,8 +18,9 @@ public final class DeliveryStatusStore {
     /** 最近状态最多保留多少条。 */
     static final int MAX_RECENT = 200;
 
-    private final ConcurrentHashMap<UUID, Entry> current = new ConcurrentHashMap<>();
-    private final CopyOnWriteArrayList<Entry> recent = new CopyOnWriteArrayList<>();
+    final ConcurrentHashMap<UUID, Entry> current = new ConcurrentHashMap<>();
+    private final Deque<Entry> recent = new ArrayDeque<>();
+    private final Object recentLock = new Object();
 
     /** 记录一次状态；同时写入当前状态与历史。 */
     public void record(UUID playerId, String playerName, PackStatus status, String sha1) {
@@ -32,9 +34,11 @@ public final class DeliveryStatusStore {
                 sha1 == null ? "" : sha1,
                 System.currentTimeMillis());
         current.put(playerId, entry);
-        recent.add(entry);
-        while (recent.size() > MAX_RECENT) {
-            recent.remove(0);
+        synchronized (recentLock) {
+            recent.addFirst(entry);
+            while (recent.size() > MAX_RECENT) {
+                recent.removeLast();
+            }
         }
     }
 
@@ -62,9 +66,17 @@ public final class DeliveryStatusStore {
     /** 最近的状态，新的在前。 */
     public List<Entry> recent(int limit) {
         int capped = Math.max(1, Math.min(limit, MAX_RECENT));
-        List<Entry> snapshot = new ArrayList<>(recent);
-        snapshot.sort((left, right) -> Long.compare(right.at(), left.at()));
-        return snapshot.size() <= capped ? snapshot : snapshot.subList(0, capped);
+        List<Entry> snapshot;
+        synchronized (recentLock) {
+            snapshot = new ArrayList<>(Math.min(capped, recent.size()));
+            for (Entry entry : recent) {
+                if (snapshot.size() >= capped) {
+                    break;
+                }
+                snapshot.add(entry);
+            }
+        }
+        return snapshot;
     }
 
     /** 玩家下线时清理当前状态；历史保留，供 /rps rejected 查看。 */

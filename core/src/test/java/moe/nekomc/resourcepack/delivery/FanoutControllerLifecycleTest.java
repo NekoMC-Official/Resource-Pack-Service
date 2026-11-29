@@ -291,4 +291,18 @@ class FanoutControllerLifecycleTest {
         public void publish(String url, String sha1) {
         }
     }
+
+    @Test
+    void quitDropsQueuedTaskOnNextTick() {
+        FanoutController controller = controller(64, 0, 1, false);
+        UUID quitting = UUID.randomUUID();
+        controller.enqueue(List.of(quitting), "sha", false, clock.get());
+        controller.playerLeft(quitting);
+
+        scheduler.tick();
+        assertEquals(0, delivery.pushed.size(), "下线后队列里的残留项不能再推");
+        assertEquals(1L, controller.stats().getDropped());
+        assertEquals(0, controller.stats().getQueued());
+        controller.close();
+    }
 }

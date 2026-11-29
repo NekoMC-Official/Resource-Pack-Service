@@ -168,15 +168,6 @@ pub enum Severity {
 }
 
 impl Severity {
-    /// 排序用：数值越小越严重。
-    pub fn rank(self) -> u8 {
-        match self {
-            Severity::High => 0,
-            Severity::Medium => 1,
-            Severity::Low => 2,
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Severity::High => "high",

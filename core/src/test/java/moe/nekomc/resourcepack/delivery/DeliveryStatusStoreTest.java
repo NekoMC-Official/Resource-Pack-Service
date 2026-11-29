@@ -3,6 +3,7 @@ package moe.nekomc.resourcepack.delivery;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.util.List;
 import java.util.UUID;
 import moe.nekomc.resourcepack.api.PackStatus;
 import org.junit.jupiter.api.Test;
@@ -55,5 +56,17 @@ class DeliveryStatusStoreTest {
         assertEquals(3, store.recent(3).size());
         assertEquals(PackStatus.UNKNOWN, store.status(null));
         assertNull(store.hash(null));
+    }
+
+    @Test
+    void recentKeepsRecordOrderNewestFirst() {
+        DeliveryStatusStore store = new DeliveryStatusStore();
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        store.record(first, "First", PackStatus.PENDING, "aaaa");
+        store.record(second, "Second", PackStatus.LOADED, "bbbb");
+
+        assertEquals(List.of("Second", "First"), store.recent(2).stream().map(DeliveryStatusStore.Entry::playerName).toList());
+        assertEquals(List.of("Second"), store.recent(1).stream().map(DeliveryStatusStore.Entry::playerName).toList());
     }
 }

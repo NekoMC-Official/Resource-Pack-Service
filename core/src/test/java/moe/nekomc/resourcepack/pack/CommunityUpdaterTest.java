@@ -324,4 +324,22 @@ class CommunityUpdaterTest {
             broken.stop(0);
         }
     }
+    @Test
+    void undeclaredSizeStillDownloadsAndWarns() throws Exception {
+        server.createContext("/zero-index.json", exchange -> {
+            byte[] body = indexOf(packJson("demo", "Demo", sha1, "objects/" + sha1 + ".zip", 0))
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+
+        CommunityUpdater updater = updater(URI.create(base + "/zero-index.json"), false, "Demo"::equals);
+        RemoteUpdateResult result = updater.update(true);
+
+        assertTrue(result.getChanged(), result.getMessage());
+        assertArrayEquals(zip, Files.readAllBytes(directory.resolve("demo.zip")));
+        assertTrue(logs.stream().anyMatch(line -> line.contains("未声明")), logs.toString());
+    }
+
 }

@@ -318,8 +318,8 @@ class PackPublisher(private val plugin: PackHost) {
                     plugin.logger().info("按 force 排队重推 " + targets.size + " 名玩家")
                 } else {
                     var pushed = 0
-                    for (player in plugin.onlinePlayers()) {
-                        pushed += delivery.push(player.uniqueId(), true)
+                    for (id in targets) {
+                        pushed += delivery.push(id, true)
                     }
                     plugin.logger().info("按 force 重推给 " + pushed + " 名玩家")
                 }

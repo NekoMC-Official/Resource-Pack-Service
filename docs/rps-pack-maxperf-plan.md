@@ -1331,3 +1331,32 @@ Java 版服务端只把 URL 与 SHA-1 交给客户端，客户端下载到的仍
 zip64 场景（条目数 65535 以上）仍写单盘盘号 0/1，以保 Java 可读；writer 里注释了这个取舍。
 
 jar xvf、Java 读取器、内存 dump、ResourcePackExtractor / MCRPX 这类专门工具都能读；混淆只能跟着工具更新做对抗，不能承诺「解不开」。异常 zip 有可能被启动器预检或杀软标记，出问题先把 merge.protect.mode 设回 off 再排查。宣传口径统一写「提高随手解包的成本」。
+
+## 42. 全仓逻辑优化（2026-11-29）
+
+### 42.1 Rust：服务协议与扫描
+
+- serve 的读线程从无界通道改为 sync_channel(1)：父进程一时不读时子进程只多算一帧，不会把整包帧堆在内存里。
+- 帧长为 0 或超过 16 MiB 时不再直接 break 后以 0 退出：先往 stdout 写 {"ok":false,"error":"……帧长度……"} 的错误帧，再以 2 退出，父进程能拿到原因而不是只看到 EOF。
+- 多格式合并的格式区间改为直接遍历 (reader, range) 对，不再用 readers.zip(ranges)（两者长度不一致时会错位）。
+- 删除未使用的 Severity::rank。
+
+### 42.2 JVM：下载、回执与状态
+
+- CommunityUpdater.download 不再把整包读进 ByteArray：边读边写 staging 文件、边更新 SHA-1，超过 max-pack-bytes 立即中止；失败、sha1 不符、大小不符都会删掉半成品。
+- 回执回调（Paper PackPusher.onStatus、Fabric FabricPackDelivery.onResponse）改用 fanoutOrNull()：notify/none 模式不再因为一条回执就建出常驻 ticker。
+- FanoutController.playerLeft 删掉两个 PriorityQueue.removeIf 的全量扫描，残留项交给 tick 的 seq 判断；重试任务按 Task.join 回到原队列，进服推送的重试不再被降级到全体队列。
+- PackHttpServer.publish 收到发布方给的 sha1 后直接种 ETag 缓存（键仍是 文件 + 大小 + 修改时间），换包后第一个请求不必再整包算一遍 SHA-1；文件暂时不可读时退回按需计算。
+- PackPublisher 的 force 分支复用已经算好的 targets，不再重新遍历在线玩家。
+- DeliveryStatusStore 的最近历史从 CopyOnWriteArrayList（每次 add + remove(0) 都是全量拷贝）改为 ArrayDeque + 锁，只复制要返回的前 N 条。
+- EntryManifest.scan 改为流式摘要：不再把每个条目读成 ByteArray 再算 SHA-1。
+
+### 42.3 明确不改的部分
+
+writer 的两条直拷循环、jsonmerge 的两遍树、RawSlice 的 Arc<AtomicU64>、verify_raw 的 BufReader、冲突全排序、Body::Owned 的 clone、serde 两次解析、两平台状态映射与 build.gradle.kts 的重复，都属于「改了收益小、回归面大」的项，留给需要时再做。
+
+### 42.4 验证
+
+- Rust：59 项全绿（lib 7 + mcmeta 2 + merge 27 + scan 9 + serve 2 + writer 12）；新增 serve_reports_invalid_frame_length_and_exits_nonzero。
+- JVM：core 21 个套件 / 120 项，设 RPS_PACK_BIN 后 0 跳过；新增 publishedSha1SeedsEtagCache、recentKeepsRecordOrderNewestFirst、quitDropsQueuedTaskOnNextTick，分别锁住 ETag 种入、状态历史顺序与下线后的队列清理。
+- 构建与体积：BUILD SUCCESSFUL；jar 守卫 Paper 2,641,466 B ≤ 2,750,000、Fabric 2,789,157 B ≤ 2,900,000（以 tools/check_jar_size.py 输出为准，构建更新后可能小幅漂移）。

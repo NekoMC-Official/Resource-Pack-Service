@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
 use rps_pack::model::Request;
@@ -108,12 +108,18 @@ fn emit(text: &str, success: bool) {
 ///
 /// 请求帧：{"output": "<产物路径>", "request": <merge 的请求对象>}
 /// 响应帧：合并报告（ok:true）或 {"ok":false,"error":"..."}；出错不会杀掉进程。
+enum ServeInput {
+    Frame(Vec<u8>),
+    Fatal(String),
+}
+
 fn run_serve(args: &[String]) {
     let idle = flag(args, "--idle-seconds")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(300)
         .max(1);
-    let (sender, receiver) = channel::<Vec<u8>>();
+    // 单帧在途：父进程读到响应后才发下一帧，这里只留一帧的余量。
+    let (sender, receiver) = sync_channel::<ServeInput>(1);
     std::thread::Builder::new()
         .name("rps-pack-serve-stdin".to_string())
         .spawn(move || {
@@ -126,13 +132,16 @@ fn run_serve(args: &[String]) {
                 }
                 let length = u32::from_le_bytes(header) as usize;
                 if length == 0 || length > MAX_FRAME_BYTES {
+                    let _ = sender.send(ServeInput::Fatal(format!(
+                        "帧长度 {length} 不合法：允许 1..{MAX_FRAME_BYTES} 字节"
+                    )));
                     break;
                 }
                 let mut frame = vec![0u8; length];
                 if input.read_exact(&mut frame).is_err() {
                     break;
                 }
-                if sender.send(frame).is_err() {
+                if sender.send(ServeInput::Frame(frame)).is_err() {
                     break;
                 }
             }
@@ -141,12 +150,19 @@ fn run_serve(args: &[String]) {
     let stdout = std::io::stdout();
     loop {
         match receiver.recv_timeout(Duration::from_secs(idle)) {
-            Ok(frame) => {
+            Ok(ServeInput::Frame(frame)) => {
                 let payload = serve_frame(&frame);
                 let mut output = stdout.lock();
                 if write_frame(&mut output, &payload).is_err() {
                     break;
                 }
+            }
+            Ok(ServeInput::Fatal(message)) => {
+                let payload = error_json(message);
+                let mut output = stdout.lock();
+                let _ = write_frame(&mut output, &payload);
+                let _ = output.flush();
+                std::process::exit(2);
             }
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
         }

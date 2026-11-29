@@ -301,7 +301,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         statuses.record(id, name, mapped, sha1);
         platform.statusChanged(id, name, mapped, sha1);
         var publisher = platform.publisher();
-        var controller = publisher == null ? null : publisher.fanout();
+        var controller = publisher == null ? null : publisher.fanoutOrNull();
         if (controller != null) {
             controller.onStatus(id, mapped, sha1);
         }

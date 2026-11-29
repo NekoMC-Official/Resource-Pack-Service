@@ -117,3 +117,20 @@ fn serve_handles_multiple_frames_and_errors_without_exiting() {
     let status = child.wait().expect("等待 serve 退出");
     assert!(status.success(), "serve 退出码异常: {status}");
 }
+
+#[test]
+fn serve_reports_invalid_frame_length_and_exits_nonzero() {
+    let (mut child, mut stdin, mut stdout) = spawn_serve();
+    stdin.write_all(&0u32.to_le_bytes()).expect("写零长度帧");
+    stdin.flush().expect("刷新帧");
+    let response = read_frame(&mut stdout);
+    assert_eq!(response.get("ok").and_then(|value| value.as_bool()), Some(false));
+    let message = response
+        .get("error")
+        .and_then(|value| value.as_str())
+        .expect("错误帧带 error");
+    assert!(message.contains("帧长度"), "错误文案不对: {message}");
+    drop(stdin);
+    let status = child.wait().expect("等待 serve 退出");
+    assert_eq!(status.code(), Some(2), "serve 退出码异常: {status}");
+}

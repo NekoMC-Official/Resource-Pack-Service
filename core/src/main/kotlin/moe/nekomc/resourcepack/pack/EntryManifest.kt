@@ -57,8 +57,20 @@ object EntryManifest {
                 if (entry.isDirectory()) {
                     continue
                 }
-                val bytes = archive.getInputStream(entry).use { it.readBytes() }
-                out[entry.name] = sha1Of(bytes)
+                val digest = java.security.MessageDigest.getInstance("SHA-1")
+                archive.getInputStream(entry).use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        digest.update(buffer, 0, read)
+                    }
+                }
+                val hex = StringBuilder(40)
+                for (value in digest.digest()) {
+                    hex.append(String.format(java.util.Locale.ROOT, "%02x", value))
+                }
+                out[entry.name] = hex.toString()
             }
         }
         return out

@@ -57,6 +57,7 @@ class FanoutController @JvmOverloads constructor(
         val at: Long,
         val attempts: Int,
         val force: Boolean,
+        val join: Boolean,
     )
 
     private val lock = Any()
@@ -178,10 +179,10 @@ class FanoutController @JvmOverloads constructor(
                         return
                     }
                     if (current.attempts < retryLimit && !closed) {
-                        val retry = Task(player, retrySha1, current.attempts + 1, now + retryDelayMs, seq++, current.force, false)
+                        val retry = Task(player, retrySha1, current.attempts + 1, now + retryDelayMs, seq++, current.force, current.join)
                         pending[player] = retry
                         retried++
-                        broadcastQueue.add(retry)
+                        if (retry.join) joinQueue.add(retry) else broadcastQueue.add(retry)
                     } else {
                         failed++
                     }
@@ -198,8 +199,7 @@ class FanoutController @JvmOverloads constructor(
                 dropped++
             }
             pending.remove(player)
-            joinQueue.removeIf { it.player == player }
-            broadcastQueue.removeIf { it.player == player }
+            // 队列里的残留项由 tick 按 pending[player].seq 判陈旧，不必在这里逐个扫。
         }
     }
 
@@ -261,7 +261,7 @@ class FanoutController @JvmOverloads constructor(
                     continue
                 }
                 pending.remove(head.player)
-                inflight[head.player] = Inflight(head.sha1, now, head.attempts, head.force)
+                inflight[head.player] = Inflight(head.sha1, now, head.attempts, head.force, head.join)
                     due.add(head)
                 }
                 windowPushes += due.size

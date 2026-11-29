@@ -213,6 +213,9 @@ class CommunityUpdater(
         if (Files.isRegularFile(target) && sha1Hex(target).equals(entry.sha1, ignoreCase = true)) {
             return null
         }
+        if (entry.bytes <= 0) {
+            log.accept("社区清单未声明包 " + pack.id() + " 的大小，仅校验 SHA-1")
+        }
 
         val uri = objectUri(entry.file)
         val response = client.send(
@@ -229,22 +232,44 @@ class CommunityUpdater(
         if (requireHttps && !isHttps(response.uri())) {
             throw IOException("包 " + pack.id() + " 被重定向到非 HTTPS 地址")
         }
-        val bytes = response.body().use { readLimited(it, maxPackBytes, "包 " + pack.id()) }
-        val actual = sha1Hex(bytes)
-        if (!actual.equals(entry.sha1, ignoreCase = true)) {
-            throw IOException("包 " + pack.id() + " 的 sha1 不匹配（期望 " + entry.sha1 + "，实际 " + actual + "）")
-        }
-        if (entry.bytes > 0 && bytes.size.toLong() != entry.bytes) {
-            throw IOException(
-                "包 " + pack.id() + " 的大小不匹配（期望 " + entry.bytes + "，实际 " + bytes.size + "）"
-            )
-        }
         val staged = staging.resolve(pack.id() + ".zip").normalize()
         if (!staged.startsWith(staging)) {
             throw IOException("包 " + pack.id() + " 的 staging 路径越界")
         }
-        Files.write(staged, bytes)
-        log.accept("社区资源包已下载 " + pack.id() + "（" + bytes.size + " 字节）")
+        val digest = MessageDigest.getInstance("SHA-1")
+        var total = 0L
+        try {
+            response.body().use { body ->
+                Files.newOutputStream(staged).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = body.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > maxPackBytes) {
+                            throw IOException("包 " + pack.id() + " 超过大小上限 " + maxPackBytes + " 字节")
+                        }
+                        digest.update(buffer, 0, read)
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            Files.deleteIfExists(staged)
+            throw error
+        }
+        val actual = hex(digest.digest())
+        if (!actual.equals(entry.sha1, ignoreCase = true)) {
+            Files.deleteIfExists(staged)
+            throw IOException("包 " + pack.id() + " 的 sha1 不匹配（期望 " + entry.sha1 + "，实际 " + actual + "）")
+        }
+        if (entry.bytes > 0 && total != entry.bytes) {
+            Files.deleteIfExists(staged)
+            throw IOException(
+                "包 " + pack.id() + " 的大小不匹配（期望 " + entry.bytes + "，实际 " + total + "）"
+            )
+        }
+        log.accept("社区资源包已下载 " + pack.id() + "（" + total + " 字节）")
         return staged
     }
 

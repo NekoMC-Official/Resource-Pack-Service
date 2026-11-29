@@ -265,10 +265,9 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
         format_max = format_max.min(*high);
     }
     if format_min > format_max {
-        let detail = readers
+        let detail = ranges
             .iter()
-            .zip(ranges.iter())
-            .map(|(_reader, (id, low, high))| format!("{id}={low}..{high}"))
+            .map(|(id, low, high)| format!("{id}={low}..{high}"))
             .collect::<Vec<_>>()
             .join(", ");
         return err(format!("格式区间无交集：{detail}"));

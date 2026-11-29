@@ -267,7 +267,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
             statuses.record(player.getUniqueId(), player.getName(), mapped, sha1);
             fire(player, mapped, sha1);
             var current = plugin.publisher();
-            var controller = current == null ? null : current.fanout();
+            var controller = current == null ? null : current.fanoutOrNull();
             if (controller != null) {
                 controller.onStatus(player.getUniqueId(), mapped, sha1);
             }

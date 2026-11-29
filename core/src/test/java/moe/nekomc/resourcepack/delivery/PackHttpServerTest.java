@@ -40,7 +40,7 @@ class PackHttpServerTest {
         server = new PackHttpServer(zip, "127.0.0.1", 0, "/pack/merged.zip");
         server.start();
         url = "http://127.0.0.1:" + server.port() + "/pack/merged.zip";
-        server.publish(url, SHA1);
+        server.publish(url, sha1Hex(BODY));
         client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     }
 
@@ -156,6 +156,17 @@ class PackHttpServerTest {
         } finally {
             limited.close();
         }
+    }
+
+    @Test
+    void publishedSha1SeedsEtagCache() throws Exception {
+        String seeded = sha1Hex("seeded value".getBytes(StandardCharsets.UTF_8));
+        server.publish(url, seeded);
+        HttpResponse<byte[]> response = client.send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, response.statusCode());
+        assertEquals("\"" + seeded + "\"", response.headers().firstValue("ETag").orElse(""),
+                "发布摘要应直接成为 ETag，不依赖整包重算");
     }
 
     @Test

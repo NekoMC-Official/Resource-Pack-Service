@@ -361,7 +361,17 @@ public final class PackHttpServer implements AutoCloseable {
         this.lastUrl = url == null ? "" : url;
         // 摘要还会给状态页看；ETag 交给 etagFor 按文件实际内容算。
         this.publishedSha1 = sha1 == null ? "" : sha1;
-        this.etagEntry = new EtagEntry("", "");
+        EtagEntry seeded = new EtagEntry("", "");
+        String value = sha1 == null ? "" : sha1.trim();
+        if (!value.isEmpty()) {
+            try {
+                String key = zipFile + "|" + Files.size(zipFile) + "|" + Files.getLastModifiedTime(zipFile).toMillis();
+                seeded = new EtagEntry(key, Sha1Hex.quote(value));
+            } catch (IOException ignored) {
+                // 文件暂时不可读时退回按需计算，不影响发布。
+            }
+        }
+        this.etagEntry = seeded;
     }
 
     /** 实际监听的端口；未启动时为 -1。 */
