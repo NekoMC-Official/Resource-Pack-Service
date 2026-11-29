@@ -28,7 +28,15 @@ object Mergers {
             }
             binary = bundled
         }
-        return RustPackMerger(binary, dataFolder, engine.rustTimeoutMs(), config.policy(), config.jsonMerge())
+        return RustPackMerger(
+            binary,
+            dataFolder,
+            engine.rustTimeoutMs(),
+            config.policy(),
+            config.jsonMerge(),
+            config.mergeProtectMode(),
+            config.mergeProtectSalt()
+        )
     }
 
     @JvmStatic

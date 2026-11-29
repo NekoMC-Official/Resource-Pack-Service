@@ -1,6 +1,7 @@
 package moe.nekomc.resourcepack.merge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,6 +15,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 import moe.nekomc.resourcepack.core.Hashing;
@@ -39,7 +41,7 @@ class RustPackMergerTest {
     private static RustPackMerger merger() {
         Path binary = binary();
         Assumptions.assumeTrue(Files.isRegularFile(binary), "缺少 rps-pack 可执行文件，跳过");
-        return new RustPackMerger(binary, Path.of(".").toAbsolutePath(), 60_000, "override", true);
+        return new RustPackMerger(binary, Path.of(".").toAbsolutePath(), 60_000, "override", true, "off", "");
     }
 
     @Test
@@ -130,7 +132,7 @@ class RustPackMergerTest {
     @Test
     void missingBinaryIsReportedClearly(@TempDir Path dir) {
         RustPackMerger merger = new RustPackMerger(
-                dir.resolve("nope/rps-pack.exe"), dir, 5_000, "override", true);
+                dir.resolve("nope/rps-pack.exe"), dir, 5_000, "override", true, "off", "");
         MergeUnavailableException error = assertThrows(MergeUnavailableException.class, () -> merger.merge(
                 List.of(new ZipSource("a", true, zip(dir.resolve("a.zip"), Map.of("assets/x.txt", "x")), "", 0, List.of())),
                 46, "d", dir.resolve("out.zip")));
@@ -159,4 +161,69 @@ class RustPackMergerTest {
         }
         return file;
     }
+
+    @Test
+    void protectedOutputStaysReadableAndHidesLocalNames(@TempDir Path dir) throws IOException {
+        Path binary = binary();
+        Assumptions.assumeTrue(Files.isRegularFile(binary), "缺少 rps-pack 可执行文件，跳过");
+        RustPackMerger merger = new RustPackMerger(
+                binary, Path.of(".").toAbsolutePath(), 60_000, "override", true, "light", "test-salt");
+        Path source = zip(dir.resolve("source.zip"), Map.of(
+                "pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"plain\"}}",
+                "assets/demo/only.txt", "payload"));
+        List<ZipSource> sources = List.of(new ZipSource("demo", true, source, "", 0, List.of()));
+
+        Path out = dir.resolve("protected.zip");
+        merger.merge(sources, 46, "protected", out);
+
+        byte[] bytes = Files.readAllBytes(out);
+        assertEquals("PK\u0005\u0006", new String(bytes, 0, 4, StandardCharsets.ISO_8859_1));
+        assertEquals(0xFF, bytes[4] & 0xFF);
+        assertEquals(0xFF, bytes[5] & 0xFF);
+        try (ZipFile zip = new ZipFile(out.toFile())) {
+            assertEquals("payload", new String(
+                    zip.getInputStream(zip.getEntry("assets/demo/only.txt")).readAllBytes(),
+                    StandardCharsets.UTF_8));
+        }
+
+        int firstLocal = -1;
+        for (int i = 4; i + 30 < bytes.length; i++) {
+            if (bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x03 && bytes[i + 3] == 0x04) {
+                firstLocal = i;
+                break;
+            }
+        }
+        assertNotEquals(-1, firstLocal, "应能找到第一个本地文件头");
+        int localNameLength = (bytes[firstLocal + 26] & 0xFF) | ((bytes[firstLocal + 27] & 0xFF) << 8);
+        String localName = new String(bytes, firstLocal + 30, localNameLength, StandardCharsets.ISO_8859_1);
+        int central = -1;
+        for (int i = 30; i + 46 < bytes.length; i++) {
+            if (bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x01 && bytes[i + 3] == 0x02) {
+                central = i;
+                break;
+            }
+        }
+        assertNotEquals(-1, central, "应能找到中央目录");
+        int centralNameLength = (bytes[central + 28] & 0xFF) | ((bytes[central + 29] & 0xFF) << 8);
+        String centralName = new String(bytes, central + 46, centralNameLength, StandardCharsets.ISO_8859_1);
+        assertNotEquals(centralName, localName, "本地头文件名应被替换");
+        assertEquals(centralName.length(), localName.length(), "替换后的文件名应与原名等长");
+    }
+
+
+    @Test
+    void plainOutputKeepsTheOrdinaryZipPrefix(@TempDir Path dir) throws IOException {
+        RustPackMerger merger = merger();
+        Path source = zip(dir.resolve("plain-source.zip"), Map.of(
+                "pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"plain\"}}",
+                "assets/demo/plain.txt", "plain"));
+        List<ZipSource> sources = List.of(new ZipSource("demo", true, source, "", 0, List.of()));
+
+        Path out = dir.resolve("plain.zip");
+        merger.merge(sources, 46, "plain", out);
+
+        byte[] bytes = Files.readAllBytes(out);
+        assertEquals("PK\u0003\u0004", new String(bytes, 0, 4, StandardCharsets.ISO_8859_1));
+    }
+
 }

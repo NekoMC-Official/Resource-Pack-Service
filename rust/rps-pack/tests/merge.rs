@@ -75,6 +75,8 @@ fn request(sources: Vec<Source>) -> Request {
         policy: Policy::Override,
         json_merge: true,
         verify_sources: false,
+        protect: false,
+        protect_salt: String::new(),
         sources,
     }
 }

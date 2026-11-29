@@ -24,6 +24,8 @@ import moe.nekomc.resourcepack.core.ZipSource;
  */
 public final class RustPackMerger implements Merger {
 
+    private static final java.util.logging.Logger LOGGER =
+            java.util.logging.Logger.getLogger("ResourcePackService");
     private static final int STDOUT_LIMIT = 8 << 20;
 
     private final Path binary;
@@ -31,13 +33,29 @@ public final class RustPackMerger implements Merger {
     private final int timeoutMs;
     private final String policy;
     private final boolean jsonMerge;
+    private final String protectMode;
+    private final String protectSalt;
 
-    public RustPackMerger(Path binary, Path workDir, int timeoutMs, String policy, boolean jsonMerge) {
+    public RustPackMerger(
+            Path binary,
+            Path workDir,
+            int timeoutMs,
+            String policy,
+            boolean jsonMerge,
+            String protectMode,
+            String protectSalt) {
         this.binary = binary;
         this.workDir = workDir;
         this.timeoutMs = timeoutMs;
         this.policy = policy;
         this.jsonMerge = jsonMerge;
+        String mode = protectMode == null ? "off" : protectMode.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!mode.equals("off") && !mode.equals("light")) {
+            LOGGER.warning("merge.protect.mode=" + mode + " 不是 off/light，本次合并按 off 处理");
+            mode = "off";
+        }
+        this.protectMode = mode;
+        this.protectSalt = protectSalt == null ? "" : protectSalt;
     }
 
     @Override
@@ -54,7 +72,9 @@ public final class RustPackMerger implements Merger {
                 serveFrame(sources, formatOverride, description, stagingFile),
                 timeoutMs);
         if (served != null) {
-            return result(served.toString(), started, output);
+            MergeResult merged = result(served.toString(), started, output);
+            verifyReadable(output);
+            return merged;
         }
         Path errFile = output.resolveSibling(output.getFileName() + ".stderr");
         ProcessBuilder builder = new ProcessBuilder(
@@ -115,10 +135,35 @@ public final class RustPackMerger implements Merger {
             if (exit != 0) {
                 throw new MergeUnavailableException("rps-pack 退出码 " + exit + "：" + stderr);
             }
-            return result(stdout, started, output);
+            MergeResult merged = result(stdout, started, output);
+            verifyReadable(output);
+            return merged;
         } finally {
             // 超时/中断/退出码失败都不该在 output 目录里留下 .stderr 垃圾
             deleteQuietly(errFile);
+        }
+    }
+
+    /** 开启结构混淆后，用客户端同款读取器自检一次：打不开就不要把坏包发出去。 */
+    private void verifyReadable(Path output) {
+        if (!"light".equalsIgnoreCase(protectMode)) {
+            return;
+        }
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(output.toFile())) {
+            if (zip.size() == 0) {
+                throw new MergeUnavailableException("结构混淆后的资源包没有任何条目：" + output);
+            }
+            java.util.zip.ZipEntry meta = zip.getEntry("pack.mcmeta");
+            if (meta != null) {
+                try (java.io.InputStream in = zip.getInputStream(meta)) {
+                    in.readNBytes(1);
+                }
+            }
+        } catch (IOException error) {
+            throw new MergeUnavailableException(
+                    "结构混淆后的资源包无法被 Java 读取（merge.protect.mode=light），改回 off 可恢复："
+                            + error.getMessage(),
+                    error);
         }
     }
 
@@ -128,6 +173,11 @@ public final class RustPackMerger implements Merger {
         request.addProperty("description", description == null ? "" : description);
         request.addProperty("policy", policy == null ? "override" : policy);
         request.addProperty("json_merge", jsonMerge);
+        boolean protect = "light".equalsIgnoreCase(protectMode);
+        request.addProperty("protect", protect);
+        if (protect) {
+            request.addProperty("protect_salt", protectSalt == null ? "" : protectSalt);
+        }
         JsonArray array = new JsonArray();
         for (ZipSource source : sources) {
             JsonObject item = new JsonObject();

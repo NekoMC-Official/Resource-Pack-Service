@@ -18,6 +18,8 @@ class RpsConfig private constructor(
     private val rejectText: String,
     private val policyName: String,
     private val jsonMergeEnabled: Boolean,
+    private val protectModeName: String,
+    private val protectSaltText: String,
     private val formatOverride: Int,
     private val maxBytesValue: Long,
     private val descriptionText: String,
@@ -74,6 +76,12 @@ class RpsConfig private constructor(
 
     /** 强制 pack_format，0 表示由来源交集自动推断。 */
     fun packFormat(): Int = formatOverride
+
+    /** Structure protection mode: off or light. */
+    fun mergeProtectMode(): String = protectModeName
+
+    /** Fixed salt for structure protection. */
+    fun mergeProtectSalt(): String = protectSaltText
 
     /** 合成包体积上限（字节）。 */
     fun maxBytes(): Long = maxBytesValue
@@ -171,6 +179,8 @@ class RpsConfig private constructor(
 
     companion object {
 
+        private val LOGGER = java.util.logging.Logger.getLogger("ResourcePackService")
+
         private const val DEFAULT_INDEX =
             "https://nekomc-official.github.io/Resource-Pack-Service/community-index.json"
 
@@ -235,6 +245,15 @@ class RpsConfig private constructor(
             val announceRequiredValue =
                 config.getBoolean("provider.announce-required", requiredFlagValue)
 
+            val protectModeRaw =
+                (config.getString("merge.protect.mode", "off") ?: "off").trim().lowercase()
+            val protectMode =
+                if (protectModeRaw == "off" || protectModeRaw == "light") protectModeRaw
+                else {
+                    LOGGER.warning("merge.protect.mode=$protectModeRaw 不是 off/light，按 off 处理")
+                    "off"
+                }
+
             return RpsConfig(
                 requiredFlag = requiredFlagValue,
                 announceRequiredFlag = announceRequiredValue,
@@ -242,6 +261,8 @@ class RpsConfig private constructor(
                 rejectText = config.getString("provider.reject-message", DEFAULT_REJECT) ?: DEFAULT_REJECT,
                 policyName = config.getString("merge.policy", "override") ?: "override",
                 jsonMergeEnabled = config.getBoolean("merge.json-merge", true),
+                protectModeName = protectMode,
+                protectSaltText = config.getString("merge.protect.salt", "rps-pack") ?: "rps-pack",
                 formatOverride = format,
                 maxBytesValue = config.getLong("merge.max-bytes", 104_857_600L).coerceAtLeast(1L),
                 descriptionText = config.getString("merge.description", "NekoMC 统一资源包") ?: "",

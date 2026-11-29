@@ -27,6 +27,11 @@ pub struct Request {
     /// 直拷来源条目时是否解压校验 CRC（默认关闭，开启会放弃直拷的性能收益）。
     #[serde(default)]
     pub verify_sources: bool,
+    /// 结构混淆：假 EOCD 前缀、EOCD 盘号 0xFFFF、本地头文件名替换。
+    #[serde(default)]
+    pub protect: bool,
+    #[serde(default)]
+    pub protect_salt: String,
     #[serde(default)]
     pub sources: Vec<Source>,
 }

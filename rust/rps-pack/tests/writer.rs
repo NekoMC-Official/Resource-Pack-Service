@@ -356,3 +356,160 @@ fn stored_crc_mismatch_is_rejected() {
         .expect_err("CRC 不符应失败");
     assert!(format!("{error}").contains("CRC-32 不符"), "{error}");
 }
+
+
+#[test]
+fn protection_hides_local_names_and_keeps_central_directory() {
+    let dir = work("writer-protect");
+    let names = ["assets/demo/a.txt", "assets/demo/b.bin"];
+    let payload_a = b"alpha".repeat(40);
+    let payload_b = vec![9u8; 300];
+
+    let mut plain_path = dir.join("plain.zip");
+    let plain_sha1 = {
+        let mut writer = ZipArchiveWriter::create(&plain_path, 6).expect("create plain");
+        writer.add_deflated(names[0], &payload_a).expect("plain a");
+        writer.add_stored(names[1], &payload_b).expect("plain b");
+        writer.finish().expect("finish plain").sha1
+    };
+    let plain = std::fs::read(&plain_path).expect("read plain");
+
+    let mut protected_path = dir.join("protected.zip");
+    let protected_sha1 = {
+        let mut writer = ZipArchiveWriter::create(&protected_path, 6)
+            .expect("create protected")
+            .with_protection("unit-salt")
+            .expect("enable protection");
+        writer.add_deflated(names[0], &payload_a).expect("protected a");
+        writer.add_stored(names[1], &payload_b).expect("protected b");
+        writer.finish().expect("finish protected").sha1
+    };
+    let protected = std::fs::read(&protected_path).expect("read protected");
+
+    assert_eq!(plain_sha1, sha1_of(&plain));
+    assert_eq!(protected_sha1, sha1_of(&protected));
+    assert_eq!(protected.len(), plain.len() + 30, "prefix only adds 30 bytes");
+    assert!(protected.starts_with(b"PK\x05\x06"), "fake EOCD prefix");
+
+    let eocd = &protected[protected.len() - 22..];
+    assert_eq!(&eocd[0..4], b"PK\x05\x06");
+    assert_eq!(&eocd[4..6], &[0xFF, 0xFF], "EOCD disk number is faked");
+    assert_eq!(&eocd[6..8], &[0xFF, 0xFF], "EOCD cd start disk is faked");
+
+    let cd_offset = u32::from_le_bytes(eocd[16..20].try_into().unwrap()) as usize;
+    assert!(
+        protected[cd_offset..].windows(names[0].len()).any(|w| w == names[0].as_bytes()),
+        "central directory keeps the real name"
+    );
+
+    let local_len = u16::from_le_bytes(protected[56..58].try_into().unwrap()) as usize;
+    let local_name = &protected[60..60 + local_len];
+    assert_eq!(local_name.len(), names[0].len(), "local name keeps its length");
+    assert_ne!(local_name, names[0].as_bytes(), "local name is scrambled");
+    assert_eq!(
+        local_name,
+        scrambled(names[0], "unit-salt").as_bytes(),
+        "local name is the salted digest"
+    );
+
+    // zip crate refuses multi-disk archives, so parse the central directory by hand.
+    let mut cursor = cd_offset;
+    let mut central_names: Vec<String> = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(&protected[cursor..cursor + 4], b"PK\x01\x02");
+        let method = u16::from_le_bytes(protected[cursor + 10..cursor + 12].try_into().unwrap());
+        let compressed = u32::from_le_bytes(protected[cursor + 20..cursor + 24].try_into().unwrap()) as usize;
+        let name_len =
+            u16::from_le_bytes(protected[cursor + 28..cursor + 30].try_into().unwrap()) as usize;
+        let extra_len =
+            u16::from_le_bytes(protected[cursor + 30..cursor + 32].try_into().unwrap()) as usize;
+        let comment_len =
+            u16::from_le_bytes(protected[cursor + 32..cursor + 34].try_into().unwrap()) as usize;
+        let local_offset =
+            u32::from_le_bytes(protected[cursor + 42..cursor + 46].try_into().unwrap()) as usize;
+        central_names.push(
+            String::from_utf8(protected[cursor + 46..cursor + 46 + name_len].to_vec()).expect("name"),
+        );
+        if central_names.len() == 1 {
+            let local_name_len =
+                u16::from_le_bytes(protected[local_offset + 26..local_offset + 28].try_into().unwrap())
+                    as usize;
+            let local_extra_len =
+                u16::from_le_bytes(protected[local_offset + 28..local_offset + 30].try_into().unwrap())
+                    as usize;
+            let data_start = local_offset + 30 + local_name_len + local_extra_len;
+            let raw = &protected[data_start..data_start + compressed];
+            let mut read = Vec::new();
+            if method == 8 {
+                flate2::read::DeflateDecoder::new(raw)
+                    .read_to_end(&mut read)
+                    .expect("inflate central entry");
+            } else {
+                read.extend_from_slice(raw);
+            }
+            assert_eq!(read, payload_a, "data at the central offset matches");
+        }
+        cursor += 46 + name_len + extra_len + comment_len;
+    }
+    assert_eq!(central_names, names, "central directory names are unchanged");
+
+    let mut again_path = dir.join("protected-again.zip");
+    {
+        let mut writer = ZipArchiveWriter::create(&again_path, 6)
+            .expect("create again")
+            .with_protection("unit-salt")
+            .expect("enable protection again");
+        writer.add_deflated(names[0], &payload_a).expect("again a");
+        writer.add_stored(names[1], &payload_b).expect("again b");
+        writer.finish().expect("finish again");
+    }
+    let again = std::fs::read(&again_path).expect("read again");
+    assert_eq!(again, protected, "same salt and input give the same bytes");
+}
+
+fn scrambled(name: &str, salt: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(salt.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(name.as_bytes());
+    let hex = hex_digest(&hasher.finalize()).to_uppercase();
+    let mut out = String::new();
+    while out.len() < name.len() {
+        out.push_str(&hex);
+    }
+    out.truncate(name.len());
+    out
+}
+
+fn sha1_of(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hex_digest(&hasher.finalize())
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+#[test]
+fn protection_scrambles_non_ascii_names_without_changing_lengths() {
+    let dir = work("writer-protect-utf8");
+    let name = "assets/demo/名字.txt";
+    let path = dir.join("utf8.zip");
+    let mut writer = ZipArchiveWriter::create(&path, 6)
+        .expect("create")
+        .with_protection("盐")
+        .expect("protect");
+    writer.add_stored(name, b"x").expect("add");
+    writer.finish().expect("finish");
+
+    let bytes = std::fs::read(&path).expect("read");
+    let local_len = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    let local = &bytes[60..60 + local_len];
+    assert_eq!(local.len(), name.len(), "utf-8 name keeps byte length");
+    assert_eq!(local, scrambled(name, "盐").as_bytes());
+}

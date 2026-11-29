@@ -23,6 +23,10 @@ merge:
     binary: "bin/rps-pack"
     timeout-ms: 60000
   json-merge: true
+  # 结构混淆：light 让常规解压工具打不开，客户端照常读取；off 关闭。
+  protect:
+    mode: off
+    salt: rps-pack
   # auto 表示交给 rps-pack 自己判断；也可写 15 / 34 这种具体格式号
   pack-format: auto
   max-bytes: 104857600

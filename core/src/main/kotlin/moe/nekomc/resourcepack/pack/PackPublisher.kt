@@ -224,6 +224,9 @@ class PackPublisher(private val plugin: PackHost) {
                 ZipSource(source.id(), source.enabled(), source.file(), source.sha1(), source.priority(), source.namespaces(), source.version())
             }
             val result: MergeResult = merger().merge(zips, config.packFormat(), config.description(), created)
+            for (warning in result.warnings()) {
+                plugin.logger().warning(warning)
+            }
 
             val maxBytes = config.maxBytes()
             if (result.bytes() > maxBytes) {

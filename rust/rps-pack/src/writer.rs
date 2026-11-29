@@ -84,6 +84,8 @@ pub struct ZipArchiveWriter {
     recompressed: usize,
     stored: usize,
     raw_copied: usize,
+    /// 开启后：本地头文件名替换为等长哈希串，EOCD 盘号写成 0xFFFF。
+    protect_salt: Option<String>,
 }
 
 impl ZipArchiveWriter {
@@ -118,7 +120,22 @@ impl ZipArchiveWriter {
             recompressed: 0,
             stored: 0,
             raw_copied: 0,
+            protect_salt: None,
         })
+    }
+
+    /// 开启结构混淆：文件起始写一个假 EOCD，真实 EOCD 的盘号写成 0xFFFF，
+    /// 本地头文件名替换为等长的哈希串；中央目录保留真实名字与偏移，客户端照常读取。
+    pub fn with_protection(mut self, salt: &str) -> Result<Self> {
+        if salt.is_empty() {
+            return Ok(self);
+        }
+        if !self.entries.is_empty() {
+            return Err(MergeError::new("开启结构混淆前不能写入条目"));
+        }
+        self.protect_salt = Some(salt.to_string());
+        self.emit(&protected_prefix())?;
+        Ok(self)
     }
 
     /// 以 deflate 写入一个条目（固定走压缩，不判断收益）。
@@ -191,11 +208,15 @@ impl ZipArchiveWriter {
             )));
         }
         let flags = utf8_flag(name_bytes);
+        let local_name = match &self.protect_salt {
+            Some(salt) => scramble_name(name_bytes, salt),
+            None => name_bytes.to_vec(),
+        };
         let offset = self.pos;
         self.header.clear();
         local_header(
             &mut self.header,
-            name_bytes,
+            &local_name,
             crc,
             compressed,
             uncompressed,
@@ -307,6 +328,8 @@ impl ZipArchiveWriter {
         let needs64 =
             count >= u16::MAX as u64 || central_size >= U32_MAX || central_start >= U32_MAX;
 
+        // zip64 记录仍写单盘（0/1）：Java 的 zip64 读取器会拒绝 0xFFFF 盘号，
+        // 而 zip64 只在条目数达到 65535 以上时出现，这里优先保证客户端可读。
         if needs64 {
             let eocd64_offset = self.pos;
             let mut buffer = Vec::with_capacity(56);
@@ -332,8 +355,9 @@ impl ZipArchiveWriter {
 
         let mut eocd = Vec::with_capacity(22);
         push_u32(&mut eocd, EOCD_SIG);
-        push_u16(&mut eocd, 0);
-        push_u16(&mut eocd, 0);
+        let disk = if self.protect_salt.is_some() { 0xFFFF } else { 0 };
+        push_u16(&mut eocd, disk);
+        push_u16(&mut eocd, disk);
         push_u16(&mut eocd, count.min(u16::MAX as u64) as u16);
         push_u16(&mut eocd, count.min(u16::MAX as u64) as u16);
         push_u32(&mut eocd, central_size.min(U32_MAX) as u32);
@@ -376,11 +400,15 @@ impl ZipArchiveWriter {
             )));
         }
         let flags = utf8_flag(name_bytes);
+        let local_name = match &self.protect_salt {
+            Some(salt) => scramble_name(name_bytes, salt),
+            None => name_bytes.to_vec(),
+        };
         let offset = self.pos;
         self.header.clear();
         local_header(
             &mut self.header,
-            name_bytes,
+            &local_name,
             crc,
             compressed,
             uncompressed,
@@ -692,6 +720,42 @@ fn central_record(buffer: &mut Vec<u8>, entry: &Entry) {
     push_u32(buffer, offset32);
     buffer.extend_from_slice(&entry.name);
     buffer.extend_from_slice(&extra_field);
+}
+
+/// 30 字节假 EOCD：规范工具会把它当成多卷标记，Java 从文件尾扫描不受影响。
+fn protected_prefix() -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(30);
+    push_u32(&mut prefix, EOCD_SIG);
+    push_u16(&mut prefix, 0xFFFF);
+    push_u16(&mut prefix, 0xFFFF);
+    push_u16(&mut prefix, 0);
+    push_u16(&mut prefix, 0);
+    push_u32(&mut prefix, 0);
+    push_u32(&mut prefix, 0);
+    push_u16(&mut prefix, 0);
+    prefix.extend_from_slice(&[0u8; 8]);
+    prefix
+}
+
+/// 本地头名字：与真实名字等长的大写十六进制摘要，保证偏移不变。
+fn scramble_name(name: &[u8], salt: &str) -> Vec<u8> {
+    let mut hasher = Sha1::new();
+    hasher.update(salt.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(name);
+    let digest = hasher.finalize();
+    let digits = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(name.len());
+    let mut index = 0usize;
+    while out.len() < name.len() {
+        let byte = digest[index % digest.len()];
+        out.push(digits[(byte >> 4) as usize]);
+        if out.len() < name.len() {
+            out.push(digits[(byte & 0x0F) as usize]);
+        }
+        index += 1;
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {

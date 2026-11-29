@@ -1286,8 +1286,48 @@ Rust 52 项（lib 7 + merge 26 + mcmeta 2 + writer 9 + serve 1 + scan 7）。新
 
 ### 40.4 验证
 
-- Rust：56 项（lib 7 + mcmeta 2 + merge 27 + scan 9 + serve 1 + writer 10），新增 check_unchanged_detects_replaced_source、stored_crc_mismatch_is_rejected。
-- JVM：core 21 个套件 / 115 项（4 项需 RPS_PACK_BIN），paper 2 / 7；全量构建 BUILD SUCCESSFUL。
+- Rust：56 项（lib 7 + mcmeta 2 + merge 27 + scan 9 + serve 1 + writer 10），新增 check_unchanged_detects_replaced_source、stored_crc_mismatch_is_rejected（§41 结构混淆用例加入后为 58 项 / writer 12）。
+- JVM：core 21 个套件 / 115 项（4 项需 RPS_PACK_BIN；§41 加入后为 117 项，设 RPS_PACK_BIN 时 0 跳过），paper 2 / 7；全量构建 BUILD SUCCESSFUL。
 - jar 守卫：Paper 2,636,003 B ≤ 2,750,000；Fabric 2,783,672 B ≤ 2,900,000。新增 failedRetryDoesNotDisplaceQueuedGeneration，并把两处「迟到回执释放槽位」的断言改为「不清槽位、只计 dropped」。
 
 另外，rps-pack 的 JSON 报告改由 emit() 写出：读取方提前关闭管道（例如接到 head）时不再因 EPIPE 触发 panic：成功报告退 0，错误报告仍退 2，管道关掉不会把失败伪装成成功。
+
+
+## 41. 纯服务端结构混淆（light）
+
+### 41.1 边界
+
+Java 版服务端只把 URL 与 SHA-1 交给客户端，客户端下载到的仍是一个普通 zip，落在 .minecraft/server-resource-packs（新版本在 .minecraft/downloads）里；协议里没有加密字段，服务端也没有办法让客户端按另一种格式读。所以这里能做的只有一件事：把 zip 的结构改成常见解压工具读不懂、而客户端读取器仍然能读的样子。它提高的是随手右键解压的成本，不是防止提取，也不该按安全边界宣传。
+
+### 41.2 M0 读取器矩阵
+
+夹具是 4 个条目的最小包（pack.mcmeta、一个 stored 纹理、lang、sounds.json），逐项篡改后交给各读取器：
+
+| 组合 | Java ZipFile 17/21/25 | zipfs | jar | python zipfile | bsdtar | Expand-Archive | 7-Zip 9.20 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| v4（30 字节假 EOCD 前缀 + EOCD 盘号 0xFFFF + 本地头等长哈希名） | 通过 | 通过 | 通过 | 可列名，读内容报 BadZipFile | 退出 0，列表/解包为空 | 失败 | 失败（Can not open file as archive） |
+| v5（v4 + 本地头 name_len 置 0） | 失败（invalid block type） | 失败 | 失败 | 失败 | 失败 | 失败 | 失败 |
+| v6（v4 + 本地头 CRC/长度置 0） | 通过 | 通过 | 通过 | 失败 | 失败 | 失败 | 失败 |
+| v7（v4 + name_len-4、extra_len+4） | 通过 | 通过 | 通过 | 失败 | 失败 | 失败 | 失败 |
+| v8（v4 + name_len+4、extra_len 置 0） | 失败（invalid code lengths set） | 失败 | 失败 | 失败 | 失败 | 失败 | 失败 |
+
+结论：只有 v4 同时满足「客户端可读」和「常见工具打不开」。python 的 namelist() 能列出条目、bsdtar 退出码为 0，它们只是读内容时失败或解出空包，属于静默失败；v5/v8 会破坏 Java 读取器，不能用；v6/v7 对 Java 没有额外收益。jar xvf 走中央目录，仍能整包解开，这是公开已知的绕过路径。
+
+### 41.3 实现
+
+- rust/rps-pack/src/writer.rs：with_protection(salt) 在写任何条目之前先写 30 字节假 EOCD（PK 05 06 + 盘号 0xFFFF/0xFFFF + 全 0 计数与偏移 + 注释长度 0）；真实 EOCD 的两个盘号字段写 0xFFFF；本地头文件名换成 Sha1(salt + 0x00 + 真名) 的大写十六进制并重复到原长度，中央目录保留真名。中央目录偏移、CRC、压缩数据都不动，所以直拷条目仍是零拷贝。
+- rust/rps-pack/src/model.rs / engine.rs：请求新增 protect 与 protect_salt；write_zip 收到盐才启用，protect 为假或盐为空一律明文输出。
+- RustPackMerger：请求里带 protect/protect_salt；合并结束用 java.util.zip.ZipFile 打开产物、读一次 pack.mcmeta，打不开就抛 MergeUnavailableException 并提示改回 merge.protect.mode=off，坏包不会被发布。
+- 配置：merge.protect.mode（off / light，默认 off）与 merge.protect.salt（默认 rps-pack）。非法 mode 会被 trim 后判为 off 并打一条 warning，salt 为空时 engine 在报告 warnings 里写明按明文输出；Java 侧构造器同样规范化并告警；rps-pack 报告的 warnings 由发布器逐条写进插件日志。同盐同输入得到完全相同的字节，SHA-1 也相同。
+
+### 41.4 验证
+
+- Rust：58 项全绿（lib 7 + mcmeta 2 + merge 27 + scan 9 + serve 1 + writer 12）。新增 protection_hides_local_names_and_keeps_central_directory 与 protection_scrambles_non_ascii_names_without_changing_lengths；前者手工解析中央目录与本地头并核对盐值摘要，因为 zip crate 对盘号 0xFFFF 直接报 Multi-disk ZIP files are not supported，不能拿它验证。
+- JVM：core 21 个套件 / 117 项，设 RPS_PACK_BIN 后 0 跳过；新增 protectedOutputStaysReadableAndHidesLocalNames（合并后 ZipFile 可读、前缀与盘号正确、本地头名字是盐值摘要且与中央目录不同）与 plainOutputKeepsTheOrdinaryZipPrefix（off 时不写前缀）。
+- 构建与体积：BUILD SUCCESSFUL；jar 守卫 Paper 2,644,202 B ≤ 2,750,000、Fabric 2,791,879 B ≤ 2,900,000。
+
+### 41.5 局限与开关
+
+zip64 场景（条目数 65535 以上）仍写单盘盘号 0/1，以保 Java 可读；writer 里注释了这个取舍。
+
+jar xvf、Java 读取器、内存 dump、ResourcePackExtractor / MCRPX 这类专门工具都能读；混淆只能跟着工具更新做对抗，不能承诺「解不开」。异常 zip 有可能被启动器预检或杀软标记，出问题先把 merge.protect.mode 设回 off 再排查。宣传口径统一写「提高随手解包的成本」。

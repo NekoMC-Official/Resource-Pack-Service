@@ -305,6 +305,9 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
     let mut entries: BTreeMap<String, Winner> = BTreeMap::new();
     let mut conflicts: BTreeMap<String, ConflictState> = BTreeMap::new();
     let mut warnings: Vec<String> = Vec::new();
+        if request.protect && request.protect_salt.trim().is_empty() {
+            warnings.push("protect=true 但 protect_salt 为空，已按明文写出".to_string());
+        }
     let mut deduped = 0usize;
 
     for rank in 0..readers.len() {
@@ -351,7 +354,19 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
         );
     }
     let entry_count = entries.len();
-    let stats = write_zip(entries, &mut readers, output, request.verify_sources)?;
+    let trimmed_salt = request.protect_salt.trim();
+    let protect_salt = if request.protect && !trimmed_salt.is_empty() {
+        Some(trimmed_salt)
+    } else {
+        None
+    };
+    let stats = write_zip(
+        entries,
+        &mut readers,
+        output,
+        request.verify_sources,
+        protect_salt,
+    )?;
     let bytes = stats.bytes;
     let sha1_hex = stats.sha1.clone();
     let ratio = if raw_bytes == 0 {
@@ -674,12 +689,16 @@ fn write_zip(
     readers: &mut [SourceReader],
     output: &Path,
     verify_sources: bool,
+    protect_salt: Option<&str>,
 ) -> Result<WriteStats> {
     for reader in readers.iter() {
         reader.check_unchanged()?;
     }
     let mut temp = TempOutput::new(temp_output(output));
     let mut writer = ZipArchiveWriter::create(&temp.path, DEFLATE_LEVEL)?;
+    if let Some(salt) = protect_salt {
+        writer = writer.with_protection(salt)?;
+    }
     // 逐个取走：名字直接搬进 writer，BTreeMap 的节点与键随迭代释放。
     for (name, winner) in entries {
         let name = name.into_bytes();

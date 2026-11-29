@@ -197,6 +197,8 @@ community:
 | `merge.rust.binary` | `bin/rps-pack` | 合并器路径；留空或不存在时用 jar 内置的那份 |
 | `merge.rust.timeout-ms` | `60000` | 单次合并超时，最小 5000 |
 | `merge.json-merge` | `true` | 是否合并 lang / sounds.json（按 key 深合并）与 font / atlases（数组拼接），均限 `assets/<ns>/` 下的同名 JSON |
+| `merge.protect.mode` | `off` | 结构混淆：`off` / `light`。light 会让 7-Zip、Windows 解压打不开，python 能列出条目但读内容报错；客户端与 `jar` 仍可读，不是加密 |
+| `merge.protect.salt` | `rps-pack` | 混淆盐；同盐同输入得到完全相同的字节 |
 | `merge.pack-format` | `auto` | `auto` 取所有子包都能接受的交集；也可写具体格式号 |
 | `merge.max-bytes` | `104857600` | 合成包大小上限，超过则本次构建失败并保留上一版 |
 | `merge.description` | `NekoMC 统一资源包` | 写进 `pack.mcmeta` 的 description |
