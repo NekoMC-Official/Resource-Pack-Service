@@ -244,7 +244,7 @@ jobs:
       - name: Deploy Pages
         id: deploy
         if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.packs_changed == 'true' && steps.bundle.outputs.has_packs == 'true'
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
       - name: Publish release
         if: steps.plan.outputs.should_release == 'true'
