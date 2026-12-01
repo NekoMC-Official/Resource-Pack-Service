@@ -4,7 +4,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     java
     kotlin("jvm")
-    id("net.fabricmc.fabric-loom") version "1.19.4"
+    id("net.fabricmc.fabric-loom") version "1.19.6"
 }
 
 // 产物名与 Paper 侧同风格，Release 里两个 jar 一眼能分开。
