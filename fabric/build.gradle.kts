@@ -16,7 +16,7 @@ base {
 dependencies {
     minecraft("com.mojang:minecraft:26.3")
     implementation("net.fabricmc:fabric-loader:0.20.1")
-    implementation("net.fabricmc.fabric-api:fabric-api:0.167.0+26.3")
+    implementation("net.fabricmc.fabric-api:fabric-api:0.167.1+")
 
     // 内核（契约、合并、下发编排）与 Kotlin 运行时都塞进 mod 的嵌套 jar，
     // 服务器不需要预装 Kotlin，也不会和别人的版本打架。
