@@ -65,6 +65,18 @@ class PackHttpServerTest {
         }
     }
     @Test
+    void uppercaseDigestIsCanonicalizedBeforeSelectingTheFile() throws Exception {
+        String digest = sha1Hex(BODY);
+        server.publish(url, digest.toUpperCase(java.util.Locale.ROOT));
+        assertEquals(digest, server.sha1());
+        URI route = URI.create(url).resolve(PackChannel.DEFAULT.path(digest));
+        var response = client.send(HttpRequest.newBuilder(route).build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, response.statusCode());
+        assertArrayEquals(BODY, response.body());
+        assertEquals("\"" + digest + "\"", response.headers().firstValue("ETag").orElseThrow());
+    }
+
+    @Test
     void servesZipWithEtag() throws Exception {
         HttpResponse<byte[]> response = client.send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
                 HttpResponse.BodyHandlers.ofByteArray());

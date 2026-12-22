@@ -20,7 +20,7 @@ public record PackSnapshot(
         Map<String, String> includedSources) {
 
     public PackSnapshot {
-        includedSources = Map.copyOf(includedSources);
+        includedSources = includedSources == null ? Map.of() : Map.copyOf(includedSources);
     }
 
     public PackSnapshot(String url, String sha1, int version, long bytes, int entries,

@@ -142,9 +142,9 @@ delivery:
 
 - 单机或同网段：保持 `public-url` 为空，服务会按监听地址拼出 `http://<ip>:25580/packs/default/<sha1>.zip`。
 - 公网 / NAT / 反向代理：填**完整可访问地址**，例如
-  `public-url: "https://mc.example.com/pack/merged.zip"`。反向代理需转发 `/packs/`。服务会把末尾的兼容路径换成摘要路径，保留代理前缀和查询串。
+  `public-url: "https://mc.example.com/pack/merged.zip"`。地址须为 HTTP(S) 绝对地址，反向代理需转发 `/packs/`。服务会把末尾的兼容路径换成摘要路径，保留代理前缀和查询串。
 - 只用 CDN 或对象存储：把 `http.enabled` 设为 `false`，只填 `public-url`；推送仍然可用，
-  需自行将 `output.dir` 下的 `packs/default/<sha1>.zip` 同步到对应地址，并管理旧文件和缓存失效。
+  需自行将 `output.dir` 下的 `packs/default/<sha1>.zip` 同步到对应地址，并管理旧文件和缓存失效。启用内置出口时，监听失败会导致发布失败，即使设置了公网地址。
 
 ## 快速开始
 
@@ -338,7 +338,7 @@ service.register(source);
   等文件就绪后再调一次 `service.rebuild(false)` 即可。
 - `unregister(id)` 后同样会重建。插件 `onDisable` 里记得注销。
 - 动态来源覆盖同 ID 的配置来源，注销后恢复配置来源。非空白 `sha1()` 必须与实际文件匹配，大小写不限。
-- `batch(upserts, removals)` 一次更新多个来源并触发一次静默重建。重复 ID、同时增删同一 ID 或缺少路径会整批拒绝。未登记的 ID 不会删除配置来源。
+- `batch(upserts, removals)` 一次更新多个来源并触发一次静默重建。两个集合都为空时返回 `false`，不重建。重复 ID、同时增删同一 ID 或缺少路径会整批拒绝。未登记的 ID 不会删除配置来源。
 - `batchAndRebuildAsync(upserts, removals, forcePush)` 返回覆盖本批更新的发布结果。登记成功后若合并失败，保留登记以供修正后重建。
 - `register`、`unregister`、`invalidate` 和 `rebuild(false)` 静默重建。`rebuild(true)` 或 `forcePush=true` 按 `push.mode` 处理内容变化。同轮请求只要有一个要求公告就会启用公告。
 - 最后一个有效来源移除后，服务切入空态并向在线玩家撤回该通道的包，即使关闭公告也会撤回。
@@ -398,6 +398,8 @@ public final class PackListener implements Listener {
 `revision()` 每次发布递增，缓存命中时保持不变。`version()` 只在内容变化时递增。
 `channel()` 当前为 `default`，`packUuid()` 由通道名确定，`includedSources()` 是来源 ID 到实际 SHA-1 的只读映射。
 `empty()` 表示已发布空态，地址和摘要为空串、条目数和字节数为零，来源映射为空。
+客户端回执只包含通道 UUID 和状态。若上一轮推送尚未结束就撤包或替换，服务先撤回旧包，再发送新目标。
+这条连接后续仍可收包，但回执归属无法确定，状态保持 `UNKNOWN`，服务不会据此断开玩家。重连后恢复跟踪。
 `PackStatusEvent` 不参与取消，描述的是客户端已经返回的回执。
 
 下游插件需要编译期依赖时，直接用插件 jar 即可：`moe.nekomc.resourcepack.api` 下的接口、

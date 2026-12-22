@@ -43,7 +43,7 @@ public record BuildResult(
     }
 
     public BuildResult {
-        includedSources = empty ? Map.of() : Map.copyOf(includedSources);
+        includedSources = empty || includedSources == null ? Map.of() : Map.copyOf(includedSources);
         sha1 = sha1 == null ? "" : sha1;
         url = url == null ? "" : url;
         error = error == null || error.isBlank() ? null : error;

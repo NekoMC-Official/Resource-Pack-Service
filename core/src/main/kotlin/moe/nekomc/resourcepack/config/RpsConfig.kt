@@ -3,6 +3,7 @@ package moe.nekomc.resourcepack.config
 import java.nio.file.Files
 import java.nio.file.Path
 import moe.nekomc.resourcepack.core.ZipSource
+import moe.nekomc.resourcepack.pack.PackChannel
 import moe.nekomc.resourcepack.platform.ConfigSource
 
 /**
@@ -280,6 +281,8 @@ class RpsConfig private constructor(
                     "off"
                 }
 
+            val publicUrl = config.getString("delivery.http.public-url", "").orEmpty().trim()
+            if (publicUrl.isNotEmpty()) PackChannel.publicAddress(publicUrl)
             val httpPath = (config.getString("delivery.http.path", "/pack/merged.zip") ?: "/pack/merged.zip")
                 .trim().ifBlank { "/pack/merged.zip" }
             var variantPath = (config.getString("delivery.http.variant-path", "/pack/v/") ?: "/pack/v/").trim()
@@ -316,7 +319,7 @@ class RpsConfig private constructor(
                 httpBindAddress = config.getString("delivery.http.bind", "0.0.0.0") ?: "0.0.0.0",
                 httpPortNumber = config.getInt("delivery.http.port", 25580).coerceIn(0, 65535),
                 httpUrlPath = httpPath,
-                httpPublicUrl = (config.getString("delivery.http.public-url", "") ?: "").trim(),
+                httpPublicUrl = publicUrl,
                 httpMaxConcurrent = config.getInt("delivery.http.max-concurrent", 64).coerceIn(1, 256),
                 httpEgressKbps = config.getInt("delivery.http.egress-kbps", 0).coerceIn(0, 10_000_000),
                 httpVariantPath = variantPath,

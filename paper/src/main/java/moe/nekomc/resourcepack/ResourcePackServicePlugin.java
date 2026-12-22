@@ -32,6 +32,7 @@ import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
 import moe.nekomc.resourcepack.delivery.WatermarkService;
 import moe.nekomc.resourcepack.delivery.PackPusher;
+import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.pack.Host;
 import moe.nekomc.resourcepack.pack.HostStatus;
 import moe.nekomc.resourcepack.pack.PackHost;
@@ -70,6 +71,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     private StateStore stateStore;
     private volatile PackPublisher publisher;
     private volatile PackPusher delivery;
+    private final PackReceipts receipts = new PackReceipts();
     private SourceWatcher watcher;
     private RegisteredSources registeredSources;
     private CommunityBindingListener communityListener;
@@ -235,7 +237,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
             server.setWatermark(watermark, config.deliveryHttpVariantPath());
         }
         PackPusher pusher = new PackPusher(
-                this, server,
+                this, server, receipts,
                 config.deliveryJoinDelayTicks(),
                 config.deliveryStatusFeedback(),
                 config.required(),

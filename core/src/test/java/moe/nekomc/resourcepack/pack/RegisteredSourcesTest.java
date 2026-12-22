@@ -73,6 +73,13 @@ class RegisteredSourcesTest {
     }
 
     @Test
+    void emptyBatchDoesNotMutateOrRequestRebuild() {
+        assertFalse(service().batch(List.of(), Set.of()));
+        assertTrue(rebuilds.isEmpty());
+        assertEquals(0, registry.revision());
+    }
+
+    @Test
     void rejectsIncompleteSource() {
         RegisteredSources service = service();
         assertFalse(service.register(null));

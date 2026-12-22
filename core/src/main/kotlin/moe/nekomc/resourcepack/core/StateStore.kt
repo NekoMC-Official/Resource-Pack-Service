@@ -1,10 +1,12 @@
 package moe.nekomc.resourcepack.core
 
+import com.google.gson.JsonParser
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.logging.Logger
 
 /** 持久化内容世代与每次发布的修订号。 */
 class StateStore(private val file: Path) {
@@ -41,13 +43,16 @@ class StateStore(private val file: Path) {
         val generation = if (changed) Math.incrementExact(generationValue) else generationValue
         val revision = Math.incrementExact(revisionValue)
         val text = "{\"generation\":$generation,\"revision\":$revision,\"sha1\":\"$sha1\",\"builtAt\":\"$buildAt\"}\n"
-        file.parent?.let { Files.createDirectories(it) }
-        val temp = file.resolveSibling(file.fileName.toString() + ".tmp")
-        Files.writeString(temp, text, StandardCharsets.UTF_8)
+        val temp = PublicationStaging.create(file.toAbsolutePath().parent, "state")
         try {
-            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (unsupported: AtomicMoveNotSupportedException) {
-            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+            Files.writeString(temp, text, StandardCharsets.UTF_8)
+            try {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (unsupported: AtomicMoveNotSupportedException) {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
         }
         revisionValue = revision
         generationValue = generation
@@ -58,16 +63,21 @@ class StateStore(private val file: Path) {
 
     private fun load() {
         if (Files.notExists(file)) return
-        val text = Files.readString(file, StandardCharsets.UTF_8)
-        generationValue = match(text, "generation")?.toIntOrNull() ?: 0
-        revisionValue = match(text, "revision")?.toLongOrNull() ?: generationValue.toLong()
-        sha1Value = match(text, "sha1").orEmpty()
-        builtAtValue = match(text, "builtAt").orEmpty()
-    }
-
-    private fun match(text: String, key: String): String? {
-        // 值里可能有空格（builtAt 的日期时间），不能用空白做分隔。
-        val pattern = Regex("\"" + key + "\"\\s*:\\s*\"?([^\",}]*)")
-        return pattern.find(text)?.groupValues?.get(1)
+        try {
+            val saved = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).asJsonObject
+            val generation = saved.get("generation").asString.toInt()
+            val revision = saved.get("revision")?.asString?.toLong() ?: generation.toLong()
+            val sha1 = saved.get("sha1").asString
+            val builtAt = saved.get("builtAt").asString
+            require(generation >= 0 && revision >= generation) { "世代或修订号无效" }
+            generationValue = generation
+            revisionValue = revision
+            sha1Value = sha1
+            builtAtValue = builtAt
+        } catch (error: Exception) {
+            Logger.getLogger(StateStore::class.java.name).warning(
+                "读取发布状态失败，将从零开始：$file (" + (error.message ?: error.javaClass.name) + ")"
+            )
+        }
     }
 }

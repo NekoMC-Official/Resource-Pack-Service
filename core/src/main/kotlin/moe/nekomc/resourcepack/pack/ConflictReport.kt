@@ -10,6 +10,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import moe.nekomc.resourcepack.core.PublicationStaging
 import moe.nekomc.resourcepack.merge.MergeResult
 
 /** 冲突报告中的一条记录，字段名与 Rust 报告保持一致。 */
@@ -226,7 +227,7 @@ object ConflictReport {
     private fun writeAtomic(target: Path, content: String) {
         val parent = target.parent ?: return
         Files.createDirectories(parent)
-        val temp = Files.createTempFile(parent, "conflicts-", ".tmp")
+        val temp = PublicationStaging.create(parent, "conflicts")
         try {
             Files.writeString(temp, content, StandardCharsets.UTF_8)
             try {

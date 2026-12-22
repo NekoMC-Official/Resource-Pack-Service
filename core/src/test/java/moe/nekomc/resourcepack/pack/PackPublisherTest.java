@@ -28,6 +28,9 @@ import java.util.zip.ZipOutputStream;
 import moe.nekomc.resourcepack.api.BuildResult;
 import moe.nekomc.resourcepack.api.PackSource;
 import moe.nekomc.resourcepack.api.ResourcePackService;
+import moe.nekomc.resourcepack.command.CommandHost;
+import moe.nekomc.resourcepack.command.CommandSenderRef;
+import moe.nekomc.resourcepack.command.RpsCommand;
 import moe.nekomc.resourcepack.config.RpsConfig;
 import moe.nekomc.resourcepack.core.EngineConfig;
 import moe.nekomc.resourcepack.core.Hashing;
@@ -59,6 +62,7 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     private PackHttpServer http;
     private UUID removed;
     private int notices;
+    private RuntimeException publishError;
 
     @BeforeEach
     void start() throws IOException {
@@ -92,10 +96,6 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     void publishedBeforeCompletionAndImmediatelyWithdrawnOnEmpty() throws Exception {
         assertFalse(config.serveBeforeReady());
         assertUnavailable(503, baseUrl());
-        Path partial = Files.createFile(config.outputDir().resolve("merged-1.staging.zip"));
-        Path rustPartial = Files.createFile(config.outputDir().resolve(".merged-1.staging.zip.123.tmp"));
-        Path abandoned = Files.createFile(dir.resolve("merged.zip.tmp"));
-        Path unrelated = Files.createFile(dir.resolve("user.tmp"));
         Path file = zip("alpha");
         String actual = Hashing.sha1Hex(file);
         PackSource declared = new ZipSource("a", true, file, actual.toUpperCase(), 1, List.of());
@@ -122,10 +122,6 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         assertEquals("default", first.channel());
         assertEquals(UUID.nameUUIDFromBytes("rps:channel:default".getBytes(StandardCharsets.UTF_8)), first.packUuid());
         assertTrue(first.url().endsWith("/packs/default/" + first.sha1() + ".zip"));
-        assertFalse(Files.exists(partial));
-        assertFalse(Files.exists(abandoned));
-        assertFalse(Files.exists(rustPartial));
-        assertTrue(Files.exists(unrelated));
         assertEquals(200, get(baseUrl()).statusCode());
         assertEquals(0, notices);
 
@@ -153,12 +149,189 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
 
     @Test
+    void onlyOwnedStagingFilesAreSweptEvenWhenSharedFilesAreInputs() throws Exception {
+        var protectedFiles = new java.util.HashMap<Path, byte[]>();
+        var leftovers = new java.util.ArrayList<Path>();
+        for (Path root : List.of(dir, config.outputDir())) {
+            Path staging = Files.createDirectories(root.resolve(".rps-staging"));
+            for (String name : List.of("rps-merged-1.staging.zip", ".rps-merged-1.staging.zip.123.tmp",
+                    "rps-source-13.staging.zip", "rps-alias-14.staging.zip", "rps-state-4.tmp", "rps-conflicts-3.tmp")) {
+                leftovers.add(Files.createFile(staging.resolve(name)));
+            }
+            for (String name : List.of("source.tmp", "alias.tmp", "user.tmp", "merged.zip.tmp", "state.json.tmp",
+                    "merged-12.staging.zip", "rps-source-22.staging.zip", ".rps-staging/user.tmp")) {
+                Path path = root.resolve(name);
+                byte[] bytes = Files.readAllBytes(zip("preserve"));
+                Files.write(path, bytes);
+                protectedFiles.put(path, bytes);
+            }
+        }
+        sources.put(ZipSource.of("input", config.outputDir().resolve("source.tmp"), 1));
+        BuildResult result = publisher.rebuildAsync(false).get();
+        assertTrue(result.ok(), result.error());
+        for (Path path : leftovers) assertFalse(Files.exists(path), path.toString());
+        for (var file : protectedFiles.entrySet()) assertArrayEquals(file.getValue(), Files.readAllBytes(file.getKey()));
+    }
+
+    @Test
+    void blankFailureNeverBecomesThePreviousSuccessForConcurrentWaiters() throws Exception {
+        sources.put(ZipSource.of("a", zip("first"), 1));
+        BuildResult first = publisher.rebuildAsync(false).get();
+        assertTrue(first.ok());
+        zip("other");
+        for (String message : new String[]{"", "   ", null}) {
+            CountDownLatch start = new CountDownLatch(1);
+            worker.submit(() -> { start.await(); return null; });
+            publishError = new IllegalStateException(message);
+            var batch = IntStream.range(0, 32).mapToObj(i -> publisher.rebuildAsync(true)).toList();
+            start.countDown();
+            for (var waiter : batch) {
+                BuildResult failure = waiter.get(5, TimeUnit.SECONDS);
+                assertFalse(failure.ok());
+                assertFalse(failure.error().isBlank());
+                assertEquals(first.revision(), failure.revision());
+                assertEquals(first.sha1(), failure.sha1());
+            }
+            assertFalse(publisher.buildResult().ok());
+            assertEquals(first.sha1(), http.sha1());
+            assertEquals(first.sha1(), Hashing.sha1Hex(config.outputDir().resolve("merged.zip")));
+        }
+        assertTrue(publisher.rebuildAsync(true).get().ok());
+        assertEquals(1, notices);
+    }
+
+    @Test
+    void deliveryFailureDoesNotAdvancePersistedGenerationAndRetryAfterRestartAnnounces() throws Exception {
+        sources.put(ZipSource.of("a", zip("first"), 1));
+        BuildResult first = publisher.rebuildAsync(false).get();
+        byte[] prior = Files.readAllBytes(dir.resolve("state.json"));
+        zip("next");
+        publishError = new IllegalStateException("delivery unavailable");
+        var failure = publisher.rebuildAsync(true).get();
+        assertFalse(failure.ok());
+        assertEquals(first.sha1(), state.lastSha1());
+        assertEquals(first.version(), state.generation());
+        assertArrayEquals(prior, Files.readAllBytes(dir.resolve("state.json")));
+        assertEquals(0, notices);
+        publisher.supersede();
+        state = new StateStore(dir.resolve("state.json"));
+        assertEquals(first.revision(), state.revision());
+        var restarted = new PackPublisher(this);
+        var retry = restarted.rebuildAsync(true).get();
+        assertTrue(retry.ok(), retry.error());
+        assertEquals(first.version() + 1, retry.version());
+        assertEquals(first.revision() + 1, retry.revision());
+        assertEquals(retry.sha1(), http.sha1());
+        assertEquals(1, notices);
+        restarted.supersede();
+    }
+
+    @Test
+    void firstDeliveryFailureKeepsHttpClosedAndCachedBuildRetriesRetiredCleanup() throws Exception {
+        sources.put(ZipSource.of("a", zip("first"), 1));
+        publishError = new IllegalStateException("offline");
+        assertFalse(publisher.rebuildAsync(true).get().ok());
+        assertUnavailable(503, baseUrl());
+        var success = publisher.rebuildAsync(true).get();
+        assertTrue(success.ok());
+        Path retired = PackChannel.DEFAULT.file(config.outputDir(), "0".repeat(40));
+        Files.createFile(retired);
+        assertEquals(success, publisher.rebuildAsync(false).get());
+        assertFalse(Files.exists(retired));
+        assertEquals(200, get(success.url()).statusCode());
+    }
+
+    @Test
+    void aliasFailureCannotCommitAndSuppressRetry() throws Exception {
+        sources.put(ZipSource.of("a", zip("input"), 1));
+        Path alias = config.outputDir().resolve("merged.zip");
+        Files.delete(alias);
+        Files.createDirectory(alias);
+        assertFalse(publisher.rebuildAsync(true).get().ok());
+        assertEquals(0L, state.revision());
+        assertFalse(Files.exists(dir.resolve("state.json")));
+        assertUnavailable(503, baseUrl());
+        Files.delete(alias);
+        assertTrue(publisher.rebuildAsync(true).get().ok());
+        assertEquals(1, notices);
+    }
+
+    @Test
+    void stateWriteFailureRollsBackPublishedFileAndHttpPointer() throws Exception {
+        sources.put(ZipSource.of("a", zip("first"), 1));
+        BuildResult first = publisher.rebuildAsync(false).get();
+        zip("other");
+        Path blocked = dir.resolve(".rps-staging");
+        Files.delete(blocked);
+        Files.createFile(blocked);
+        var failed = publisher.rebuildAsync(true).get();
+        assertFalse(failed.ok());
+        assertEquals(first.sha1(), Hashing.sha1Hex(get(first.url()).body()));
+        assertEquals(first.sha1(), Hashing.sha1Hex(config.outputDir().resolve("merged.zip")));
+        assertEquals(first.revision(), new StateStore(dir.resolve("state.json")).revision());
+        Files.delete(blocked);
+        assertTrue(publisher.rebuildAsync(true).get().ok());
+        assertEquals(1, notices);
+    }
+
+    @Test
+    void inlineCallbacksCanJoinNextRoundThrowOrBlockWithoutStallingOtherWaiters() throws Exception {
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch unblock = new CountDownLatch(1);
+        worker.submit(() -> { start.await(); return null; });
+        var blocking = publisher.rebuildAsync(false).thenRun(() -> {
+            try {
+                assertTrue(unblock.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException error) {
+                throw new AssertionError(error);
+            }
+        });
+        var nested = publisher.rebuildAsync(false).thenApply(result -> publisher.rebuildAsync(false).join());
+        var throwing = publisher.rebuildAsync(false).thenRun(() -> { throw new IllegalStateException("callback"); });
+        var other = publisher.rebuildAsync(false);
+        start.countDown();
+        try {
+            assertTrue(other.get(5, TimeUnit.SECONDS).ok());
+            assertTrue(nested.get(5, TimeUnit.SECONDS).ok());
+            assertThrows(java.util.concurrent.ExecutionException.class, throwing::get);
+            worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertFalse(publisher.building());
+        } finally {
+            unblock.countDown();
+        }
+        blocking.get();
+    }
+
+    @Test
+    void pushCommandStopsBeforeFanoutForEmptyPublication() throws Exception {
+        assertTrue(publisher.rebuildAsync(false).get().empty());
+        var host = (CommandHost) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{CommandHost.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "delivery" -> this;
+                    case "publisher" -> publisher;
+                    default -> throw new AssertionError(method.getName());
+                });
+        var replies = new java.util.ArrayList<String>();
+        CommandSenderRef console = new CommandSenderRef() {
+            public String getName() { return "console"; }
+            public UUID getPlayerId() { return null; }
+            public boolean hasPermission(String node) { return true; }
+            public void sendMessage(String message) { replies.add(message); }
+        };
+        assertTrue(new RpsCommand(host).execute(console, List.of("push")));
+        assertTrue(replies.getFirst().contains("没有可推送"));
+        assertNull(publisher.fanoutOrNull());
+    }
+
+    @Test
     void failedStateWriteCannotReopenWithdrawnAssetsAndRetryRecovers() throws Exception {
         sources.put(ZipSource.of("a", zip("data"), 1));
         BuildResult first = publisher.rebuildAsync(false).get();
         assertTrue(first.ok());
         sources.clear();
-        Path blocked = Files.createDirectory(dir.resolve("state.json.tmp"));
+        Path blocked = dir.resolve(".rps-staging");
+        Files.delete(blocked);
+        Files.createFile(blocked);
         BuildResult failed = publisher.rebuildAsync(false).get();
         assertFalse(failed.ok());
         assertTrue(failed.error().contains("写入发布状态失败"));
@@ -207,7 +380,7 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         var first = publisher.rebuildAsync(false);
         assertTrue(entered.await(5, TimeUnit.SECONDS));
         sources.put(ZipSource.of("late", zip("later"), 1));
-        var next = publisher.rebuildAsync(false);
+        var next = publisher.rebuildAsync(true);
         var reentrant = first.thenCompose(result -> publisher.rebuildAsync(true));
         assertFalse(next.isDone());
         release.countDown();
@@ -340,7 +513,15 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     public Cancellable runAsyncTimer(long delay, long interval, Runnable task) { throw new AssertionError(); }
     public PackDelivery delivery() { return this; }
     public String baseUrl() { return "http://localhost:" + http.port() + http.urlPath(); }
-    public void publish(String url, String sha1) { http.publish(url, sha1); }
+    public void publish(String url, String sha1) {
+        if (publishError != null) {
+            var once = publishError;
+            publishError = null;
+            throw once;
+        }
+        http.publish(url, sha1);
+    }
+    public void resetPublication() { http.resetPublication(); }
     public void remove(UUID packUuid) { removed = packUuid; }
     public void rebuild(boolean announce) { publisher.rebuild(announce); }
     public CompletableFuture<BuildResult> rebuildAsync(boolean announce) { return publisher.rebuildAsync(announce); }

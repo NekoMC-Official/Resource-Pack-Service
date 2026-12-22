@@ -21,6 +21,7 @@ import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
+import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
 import moe.nekomc.resourcepack.delivery.WatermarkService;
 import moe.nekomc.resourcepack.pack.CommunityUpdater;
@@ -61,6 +62,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
     private final SourceRegistry registry = new SourceRegistry();
     private volatile PackPublisher publisher;
     private volatile FabricPackDelivery delivery;
+    private final PackReceipts receipts = new PackReceipts();
     private volatile PackHttpServer http;
     private volatile SourceWatcher watcher;
     private volatile CommunityUpdater communityUpdater;
@@ -315,6 +317,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
         FabricPackDelivery created = new FabricPackDelivery(
             this,
             next,
+            receipts,
             snapshot.deliveryJoinDelayTicks(),
             snapshot.deliveryStatusFeedback(),
             snapshot.required(),

@@ -48,11 +48,24 @@ public interface PackDelivery {
         return "";
     }
 
+    /** 只有明确关闭内置出口时才允许完全由外部托管。 */
+    static String configuredUrl(boolean enabled, PackHttpServer server, String custom) {
+        if (enabled && (server == null || !server.running())) {
+            throw new IllegalStateException("内置 HTTP 出口未启动，请检查监听地址和端口");
+        }
+        return custom == null ? "" : custom.trim();
+    }
+
     /** 当前对外下载地址（HTTP 出口或 delivery.http.public-url）；没有可用地址时返回空串。 */
     String baseUrl();
 
     /** 合成成功后回调：记住最新地址与摘要，并同步 HTTP 出口的缓存标记。 */
     void publish(String url, String sha1);
+
+    /** 首次发布失败时恢复未就绪状态，不能把它当作成功发布的空态。 */
+    default void resetPublication() {
+        publish("", "");
+    }
 
     /** 空态切换后撤回在线玩家的本通道包。 */
     default void remove(UUID packUuid) {

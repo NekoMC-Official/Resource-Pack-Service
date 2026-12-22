@@ -30,6 +30,7 @@ class RegisteredSources(
     }
 
     override fun batch(upserts: List<PackSource>, removals: Set<String>): Boolean {
+        if (upserts.isEmpty() && removals.isEmpty()) return false
         if (!applyBatch(upserts, removals)) return false
         host.rebuild(false)
         return true

@@ -21,6 +21,16 @@ class FanoutControllerTest {
     }
 
     @Test
+    void emptyTargetCannotQueueAJoinOrForcedBroadcast() {
+        var controller = controller(new FakeDelivery(), new FakeScheduler(), 1, 0);
+        var players = List.of(UUID.randomUUID());
+        controller.enqueue(players, "", true);
+        controller.enqueue(players, "  ", false, 0L, true);
+        assertEquals(0, controller.stats().getQueued());
+        assertEquals(0, controller.stats().getInflight());
+    }
+
+    @Test
     void skipsPlayersThatAlreadyLoadedTheSameHash() {
         FakeDelivery delivery = new FakeDelivery();
         FakeScheduler scheduler = new FakeScheduler();
@@ -75,6 +85,23 @@ class FanoutControllerTest {
         scheduler.tick();
         assertEquals(2, delivery.pushed.size());
         assertEquals(1, controller.stats().getFailed());
+    }
+
+    @Test
+    void abandoningAmbiguousReceiptFreesSlotAndPreservesQueuedTarget() {
+        var delivery = new FakeDelivery();
+        var scheduler = new FakeScheduler();
+        var controller = controller(delivery, scheduler, 1, 1);
+        UUID player = UUID.randomUUID();
+        controller.enqueue(List.of(player), "h1", false);
+        scheduler.tick();
+        controller.enqueue(List.of(player), "h2", false);
+        controller.abandon(player);
+        scheduler.tick();
+        assertEquals(List.of("h1", "h2"), delivery.sentSha);
+        assertEquals(0, controller.stats().getRetried());
+        assertEquals(1, controller.stats().getInflight());
+        controller.close();
     }
 
     @Test

@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -425,8 +426,13 @@ public final class PackHttpServer implements AutoCloseable {
         }
     }
 
+    public synchronized void resetPublication() {
+        if (watermark != null) watermark.reset(null, "");
+        publication = null;
+    }
+
     public synchronized void publish(String url, String sha1) {
-        String digest = sha1 == null ? "" : sha1;
+        String digest = sha1 == null ? "" : sha1.toLowerCase(Locale.ROOT);
         Path file = null;
         String original = "";
         if (!digest.isBlank()) {
