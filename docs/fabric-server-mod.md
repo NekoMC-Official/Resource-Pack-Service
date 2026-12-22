@@ -2,6 +2,12 @@
 
 > 状态：**已落地并真机验收**（2026-11-27）。Paper 侧能力已 1:1 迁到 Fabric 服务端，实际形态与剩余项见 §12。目标是把现有 Paper/Folia 插件的能力 1:1 搬到 **Minecraft 26.3 + Fabric 服务端**，源码进同一个仓库，沿用现有「Java 内核 → Kotlin 胶水 → Rust 合并器」分层。
 
+## 当前通道行为
+
+Fabric 与 Paper 共用 `ChannelManager`。每个通道由 `rps:channel:<id>` 的 UTF-8 字节派生 UUID，允许 `channels.<id>.uuid` 显式覆盖。延迟指定 tick 后在服务器线程上对齐玩家资源包。先为非空通道排队，再对 `reconcile.managed-channels` 中剩余的 UUID 逐个发送 `ClientboundResourcePackPopPacket(Optional.of(uuid))`，回到启用该通道的服务器时重新推送。回执按 UUID 路由到独立的 `PackReceipts`。配置示例见 [README](../README.md#通道和跨服撤包)。
+
+下载采用 `/packs/<channelId>/<sha1>.zip`。同一内容在不同通道拥有独立路径，切空、停用或替换后原摘要在源站失效。下文的阶段计划和实施记录保留历史背景。
+
 ## 1. 目标与非目标
 
 **目标**
@@ -34,7 +40,7 @@
 - 处理点：`net.minecraft.server.network.ServerCommonPacketListenerImpl#handleResourcePackResponse(ServerboundResourcePackPacket)`（public，**在 common 而不是 game listener**）
 - 发消息：`ServerPlayer#sendSystemMessage(net.minecraft.network.chat.Component)`
 - 连接句柄：`ServerPlayer.connection`（public 字段，`ServerGamePacketListenerImpl`）
-- Vanilla 自带包：`MinecraftServer#getServerResourcePack()` / `isResourcePackRequired()`（server.properties 那条），只处理它自己的 pack id，不会误判我们的随机 UUID
+- Vanilla 自带包：`MinecraftServer#getServerResourcePack()` / `isResourcePackRequired()`（server.properties 那条），只处理它自己的 pack id，不会误判我们的稳定通道 UUID
 
 ### 2.3 客户端 26.3 真值表（Paper 版已实测，Fabric 版必须一致）
 
@@ -155,7 +161,7 @@ public interface PackDelivery {
 要点：
 - `ConfigSource` 只需 `isSet/getBoolean/getInt/getString/getStringList/getSection`，`RpsConfig` 的解析逻辑一行不改即可双平台复用。
 - `Scheduler` 只暴露 `repeat(Duration, Runnable)` / `later(Duration, Runnable)` / `onMain(Runnable)`；Paper 实现走 `plugin.getServer().getGlobalRegionScheduler()`（Folia 现有路径），Fabric 走 `ServerTickEvents.END_SERVER_TICK` 计数 + `server.execute`。
-- `PackStatusEvent` 不再放共享 api：`:core` 保留 `BuildResult / PackStatus / PackSource / ResourcePackService` 四个平台无关类型；`PackStatusEvent` 各平台一份（Paper 版 `extends Event`，Fabric 版是普通类 + `EventFactory`）。这对下游意味着：联动插件换成 Fabric 版要改的只有事件 import。
+- `PackStatusEvent` 仅在 Paper 侧提供。Fabric 启动后从 `RpsFabricMod.platform().service()` 获取 `ResourcePackService`，按 `channel(id).status(playerId)` 查询状态。
 
 ## 6. Fabric 适配层清单
 
@@ -215,7 +221,7 @@ tasks.remapJar { inputFile.set(tasks.shadowJar.flatMap { it.archiveFile }) }
 | `:core` 单测 | 现有 90 项（merge / hashing / state / config 解析 / 命令解析）原样跑，零 Bukkit |
 | `:paper` 单测 | `PluginDescriptorTest`、Bukkit `FileConfiguration` 版配置测试 |
 | `:fabric` 单测 | SnakeYAML `ConfigSource` 实现 + 回执翻译（`Action` → `PackStatus`）纯函数测试 |
-| 集成 | `./gradlew :fabric:runServer` 起 26.3 服务端，`/rps rebuild` + `curl http://127.0.0.1:25580/pack/merged.zip` |
+| 集成 | `./gradlew :fabric:runServer` 起 26.3 服务端，`/rps build` 后读取快照，按 `/packs/<channelId>/<sha1>.zip` 下载并校验 SHA-1 |
 | 真机 | 26.3 客户端按 §2.3 六格逐格复测（Prompt/Enabled/Disabled × required/announce-required），并复测 T1/T2/T5/T6/T7 清单 |
 
 ## 9. 阶段计划
@@ -240,7 +246,7 @@ tasks.remapJar { inputFile.set(tasks.shadowJar.flatMap { it.archiveFile }) }
 | Adventure 版本 | core 需要显式依赖 adventure-api/minimessage，版本必须与 paper-api 自带的一致，否则运行时类冲突 | P1 用 `./gradlew :paper:dependencies` 读出 paper-api 的 adventure 版本，core 按同版本 `compileOnly`（Paper 侧）+ `implementation`（Fabric 侧 shadow） |
 | Kotlin 体积 | Fabric jar 需自带 kotlin-stdlib（约 1.7 MB） | 与 Paper 版一致；如后续想瘦身，可把 fabric 适配层改成纯 Java，core 仍 Kotlin |
 | 双平台语义漂移 | 同一配置两套实现容易分叉 | 内核与 SPI 全共享，适配层只做翻译；六格真机表作为回归清单 |
-| Vanilla 自带包冲突 | server.properties 里的 `resource-pack` 与 mod 推送并存 | 我们的 push 用随机 UUID，vanilla 只认自己的 id；文档提示两处不要同时开 |
+| Vanilla 自带包冲突 | server.properties 里的 `resource-pack` 与 mod 推送并存 | 我们的 push 用稳定通道 UUID，vanilla 只认自己的 id；文档提示两处不要同时开 |
 
 ## 11. 待确认（开工前问一次）
 
@@ -285,7 +291,7 @@ P0–P3 已落地并在真机跑通，P5（发行/CI）与 P6（对外文档）�
 
 ### 12.3 实施中踩到的三个真问题
 
-1. **`InetAddress.getLocalHost()` 给出 169.254 链路本地地址** → 推送地址变成客户端连不上的 `http://169.254.31.232:25581/...`。已在 `FabricPackDelivery` 加 `localAddress()`：优先站点内网 IPv4，其次其它非回环 IPv4，最后才回退本机名；实测变成 `http://192.168.31.24:25581/pack/merged.zip?v=1`。
+1. **自动选址**。`FabricPackDelivery.localAddress()` 优先站点内网 IPv4，其次其它非回环 IPv4，最后回退本机名。公网或反代环境请配置 `delivery.http.public-url`。
 2. **同一次回执被投递两遍**：26.3 的 `handleResourcePackResponse` 在 Netty 线程与主线程各走一次，mixin 的 HEAD 注入会进两次（日志里一行 `Netty NIO IO #2`、一行 `Server thread`）。已在 `onResponse` 里按 `(玩家, 状态, sha1)` 去重，避免重复日志与 `required` 时重复排程断开。
 3. **JUL 日志不进 `logs/latest.log`**：内核的 `PackHost.logger()` 是 `java.util.logging.Logger`，Fabric 默认只写 stdout，排查时在服务器日志里什么都看不到。已加 `FabricLog` 把 JUL 记录转交 slf4j。
 
@@ -300,7 +306,7 @@ P0–P3 已落地并在真机跑通，P5（发行/CI）与 P6（对外文档）�
 | 服务端回执 | `[01:26:41] [Netty NIO IO #3/INFO]: [资源包] 玩家 Sakana07X 已加载资源包`（去重后仅 1 行；去重前是 Netty + Server thread 各 1 行） |
 | 推送次数 | `[01:26:38] ... 向玩家 Sakana07X 推送资源包（必装提示=true）` 仅 1 行 |
 | 命令层（RCON） | `/rps status`、`/rps list`、`/rps diff`、`/rps push`、`/rps build` 全部返回中文结果 |
-| 合成与出口 | `merged/merged.zip` 538 B、第 1 版、sha1 `50d39a64b862271c2958bef0e7bcc272531cd0a2`、格式 97（97–97）、引擎 rust；`curl` → `200 538` |
+| 合成与出口 | 默认通道产物 538 B、第 1 版、sha1 `50d39a64b862271c2958bef0e7bcc272531cd0a2`、格式 97（97–97）、引擎 rust；`curl` → `200 538` |
 | 日志落点 | 桥接后内核日志出现在 `logs/latest.log`（`[resource-pack-service-1/INFO]`、`[Netty NIO IO #3/INFO]`） |
 
 环境坑：26.3 生成的 `server.properties` 里 **`white-list` 默认 `true`**，空 `whitelist.json` 会把客户端挡在"你不在此服务器的白名单中"；测试服已 `whitelist add` 并改回 `white-list=false`。

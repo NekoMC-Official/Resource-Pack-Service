@@ -45,6 +45,62 @@ class RustPackMergerTest {
     }
 
     @Test
+    void rejectsNonCanonicalGuardPaths() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new MergeGuards(List.of("assets\\*/items/*.json"), "error", 97));
+    }
+
+    @Test
+    void sharedMultilayerFixtures(@TempDir Path dir) throws IOException {
+        Path root = Path.of("../rust/rps-pack/tests/fixtures/multilayer");
+        var manifest = JsonParser.parseString(Files.readString(root.resolve("MANIFEST.json"))).getAsJsonObject();
+        var expected = manifest.getAsJsonObject("expected_merge");
+        var sources = new java.util.ArrayList<ZipSource>();
+        for (var file : manifest.getAsJsonArray("files")) {
+            var layer = file.getAsJsonObject();
+            String id = layer.get("filename").getAsString();
+            Path path = root.resolve(id);
+            assertEquals(layer.get("bytes").getAsLong(), Files.size(path));
+            assertEquals(layer.get("sha1").getAsString(), Hashing.sha1Hex(path));
+            sources.add(new ZipSource(id, true, path, "", layer.get("priority").getAsInt(), List.of()));
+        }
+        var guards = new MergeGuards(List.of("assets/*/items/*.json"), "error", 97);
+        var merger = new RustPackMerger(binary(), Path.of(".").toAbsolutePath(), 60000, "override", true, "off", "", guards);
+        Path out = dir.resolve("layers.zip");
+        var result = merger.merge(sources.subList(0, 3), 0, "layers", out);
+        assertEquals(0, result.conflictSummary().total());
+        var entries = EntryManifest.scan(out);
+        assertTrue(entries.containsKey(expected.get("marker").getAsString()));
+        var pack = JsonParser.parseString(readEntry(out, "pack.mcmeta")).getAsJsonObject().getAsJsonObject("pack");
+        for (String key : List.of("min_format", "max_format", "pack_format")) {
+            assertEquals(manifest.getAsJsonObject("pack").get(key), pack.get(key));
+        }
+        var atlas = expected.getAsJsonObject("atlas");
+        var merged = JsonParser.parseString(readEntry(out, atlas.get("path").getAsString())).getAsJsonObject();
+        var resources = new com.google.gson.JsonArray();
+        merged.getAsJsonArray("sources").forEach(s -> resources.add(s.getAsJsonObject().get("resource")));
+        assertEquals(atlas.getAsJsonArray("resources").size(), resources.size());
+        atlas.getAsJsonArray("resources").forEach(id -> assertTrue(resources.contains(id)));
+        for (var id : expected.getAsJsonArray("items")) {
+            String item = readEntry(out, "assets/" + id.getAsString().replace(":", "/items/") + ".json");
+            String model = JsonParser.parseString(item).getAsJsonObject().getAsJsonObject("model").get("model").getAsString();
+            String body = readEntry(out, "assets/" + model.replace(":", "/models/") + ".json");
+            String texture = JsonParser.parseString(body).getAsJsonObject().getAsJsonObject("textures").get("0").getAsString();
+            assertTrue(entries.containsKey("assets/" + texture.replace(":", "/textures/") + ".png"));
+        }
+        for (int i = 0; i < 2; i++) {
+            var inputs = new java.util.ArrayList<>(sources.subList(0, 3));
+            inputs.add(sources.get(3 + i));
+            var failure = assertThrows(MergeUnavailableException.class, () -> merger.merge(inputs, 0, "layers", out));
+            String message = failure.getMessage();
+            assertTrue(message.contains(manifest.getAsJsonArray("negative_cases").get(i).getAsJsonObject().get("path").getAsString()));
+            assertTrue(message.contains(inputs.getLast().id()));
+            assertTrue(message.contains(i == 0 ? sources.get(1).id() : "15..15"));
+            assertEquals(result.sha1(), Hashing.sha1Hex(out));
+        }
+    }
+
+    @Test
     void layersMergeWithHighPriorityWinningAndLangDeepMerged(@TempDir Path dir) throws IOException {
         RustPackMerger merger = merger();
         Path low = zip(dir.resolve("low.zip"), Map.of(

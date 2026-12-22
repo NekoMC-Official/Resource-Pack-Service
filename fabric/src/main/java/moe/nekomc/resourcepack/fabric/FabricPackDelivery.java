@@ -1,7 +1,6 @@
 package moe.nekomc.resourcepack.fabric;
 
 import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -9,10 +8,12 @@ import moe.nekomc.resourcepack.api.PackStatus;
 import moe.nekomc.resourcepack.config.RpsConfig;
 import moe.nekomc.resourcepack.delivery.DeliveryStatusStore;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
+import moe.nekomc.resourcepack.delivery.ChannelDelivery;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
 import moe.nekomc.resourcepack.delivery.PackTarget;
 import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.delivery.WatermarkService;
+import moe.nekomc.resourcepack.pack.ChannelRuntime;
 import moe.nekomc.resourcepack.pack.PackChannel;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
@@ -25,7 +26,7 @@ import net.minecraft.server.level.ServerPlayer;
  * <p>语义与 Paper 侧保持一致：{@code announce-required} 决定包里 required 标记；
  * 玩家拒绝后按 {@code provider.required} 断开并用自己的文案，避免被客户端内置文案抢先。</p>
  */
-public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
+public final class FabricPackDelivery implements ChannelDelivery {
 
     private static final String LOG_PREFIX = "[资源包] ";
     private static final String DEFAULT_REJECT =
@@ -33,7 +34,6 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
 
     private final FabricPlatform platform;
     private final PackHttpServer server;
-    private final int joinDelayTicks;
     private final boolean statusFeedback;
     private final boolean required;
     private final boolean announceRequired;
@@ -42,30 +42,23 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     private final DeliveryStatusStore statuses = new DeliveryStatusStore();
     private volatile WatermarkService watermark;
     private final PackReceipts receipts;
-    private static final UUID PACK_ID = PackChannel.DEFAULT.uuid();
+    private final ChannelRuntime runtime;
+    private final PackChannel channel;
     private final Publication publication = new Publication();
     private volatile boolean closed;
 
-    public FabricPackDelivery(
-        FabricPlatform platform,
-        PackHttpServer server,
-        PackReceipts receipts,
-        int joinDelayTicks,
-        boolean statusFeedback,
-        boolean required,
-        boolean announceRequired,
-        String prompt,
-        String rejectMessage
-    ) {
+    public FabricPackDelivery(FabricPlatform platform, ChannelRuntime runtime, PackHttpServer server) {
         this.platform = platform;
         this.server = server;
-        this.receipts = receipts;
-        this.joinDelayTicks = Math.max(0, joinDelayTicks);
-        this.statusFeedback = statusFeedback;
-        this.required = required;
-        this.announceRequired = announceRequired;
-        this.prompt = prompt == null ? "" : prompt;
-        this.rejectMessage = rejectMessage == null || rejectMessage.isBlank() ? DEFAULT_REJECT : rejectMessage;
+        this.runtime = runtime;
+        this.channel = runtime.getChannel();
+        this.receipts = runtime.getReceipts();
+        var config = runtime.config();
+        this.statusFeedback = config.deliveryStatusFeedback();
+        this.required = config.required();
+        this.announceRequired = config.announceRequired();
+        this.prompt = config.prompt();
+        this.rejectMessage = config.rejectMessage().isBlank() ? DEFAULT_REJECT : config.rejectMessage();
     }
 
     @Override
@@ -89,6 +82,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     @Override
     public String baseUrl() {
         var config = platform.config();
+        if (config == null) return "";
         String custom = PackDelivery.configuredUrl(config.deliveryHttpEnabled(), server, config.deliveryPublicUrl());
         if (!custom.isBlank()) return custom;
         PackHttpServer current = server;
@@ -147,8 +141,13 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     }
 
     @Override
+    public PackTarget current() {
+        return publication.current();
+    }
+
+    @Override
     public Runnable prepare(String url, String sha1) {
-        return publication.prepare(server, url, sha1);
+        return publication.prepare(server, channel, url, sha1);
     }
 
     @Override
@@ -190,7 +189,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         if (variant == null) {
             return current;
         }
-        return new PackTarget(server.variantUrl(variant.sha1()), variant.sha1());
+        return new PackTarget(server.variantUrl(channel, variant.sha1()), variant.sha1());
     }
 
     @Override
@@ -207,7 +206,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     /** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
     @Override
     public int push(UUID playerId, String sha1Override, boolean force) {
-        if (playerId == null || closed) {
+        if (playerId == null || closed || platform.player(playerId) == null) {
             return 0;
         }
         String sha1 = sha1Override == null || sha1Override.isBlank() ? publication.current().sha1() : sha1Override;
@@ -223,7 +222,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         var connection = player.connection;
         return new PackReceipts.Route(
                 () -> !closed && (target == null || publication.current() == target),
-                () -> connection.send(new ClientboundResourcePackPopPacket(Optional.of(PACK_ID))),
+                () -> connection.send(new ClientboundResourcePackPopPacket(Optional.of(channel.uuid()))),
                 task -> platform.runOnServerLater(task, PackReceipts.TIMEOUT_TICKS),
                 required ? () -> {
                     ServerPlayer online = platform.player(player.getUUID());
@@ -244,7 +243,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
             if (closed || current != publication.current()) return;
             ServerPlayer online = platform.player(playerId);
             if (online == null) {
-                var publisher = platform.publisher();
+                var publisher = runtime.getPublisher();
                 var controller = publisher == null ? null : publisher.fanoutOrNull();
                 if (controller != null) {
                     controller.playerLeft(playerId);
@@ -256,7 +255,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
                 String name = online.getGameProfile().name();
                 if (service != null) service.record(playerId, name, targetSha1);
                 platform.logger().info(LOG_PREFIX + "向玩家 " + name + " 推送资源包（必装提示=" + needed + "）：" + target);
-                online.connection.send(new ClientboundResourcePackPushPacket(PACK_ID, target, targetSha1, needed, hint));
+                online.connection.send(new ClientboundResourcePackPushPacket(channel.uuid(), target, targetSha1, needed, hint));
                 statuses.record(playerId, name, PackStatus.PENDING, targetSha1);
                 platform.statusChanged(playerId, name, PackStatus.PENDING, targetSha1);
             });
@@ -286,34 +285,9 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         return statuses.recent(limit);
     }
 
-    /** 玩家进服：按 join-delay 排一次推送。 */
-    public void onJoin(ServerPlayer player) {
-        if (closed) {
-            return;
-        }
-        UUID id = player.getUUID();
-        long delay = Math.max(1L, joinDelayTicks) * 50L;
-        platform.scheduler().runAsyncTimer(delay, 0L, () -> {
-            if (closed || publication.current().sha1().isBlank() || platform.player(id) != player) return;
-            var publisher = platform.publisher();
-            var controller = publisher == null ? null : publisher.fanout();
-            if (controller != null) {
-                controller.enqueue(java.util.List.of(id), publication.current().sha1(), true);
-            } else {
-                push(id, false);
-            }
-        });
-    }
-
-    /** 玩家下线：清掉当前状态，历史留给 /rps rejected。 */
     public void onQuit(UUID playerId) {
         statuses.remove(playerId);
-        receipts.quit(playerId);
-        var publisher = platform.publisher();
-        var controller = publisher == null ? null : publisher.fanoutOrNull();
-        if (controller != null) {
-            controller.playerLeft(playerId);
-        }
+        runtime.getPublisher().playerLeft(playerId);
     }
 
     /** 客户端回执：mixin 已经把我们发的包交给这里。 */
@@ -323,7 +297,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         }
         UUID id = player.getUUID();
         String name = player.getGameProfile().name();
-        if (!PACK_ID.equals(pushId)) return;
+        if (!channel.uuid().equals(pushId)) return;
         if (closed || platform.player(id) != player) return;
         PackStatus mapped = mapStatus(action);
         var attempt = receipts.receive(id, player.connection, publication.current(), mapped);
@@ -331,7 +305,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         String sha1 = attempt.sha1();
         statuses.record(id, name, mapped, sha1);
         platform.statusChanged(id, name, mapped, sha1);
-        var publisher = platform.publisher();
+        var publisher = runtime.getPublisher();
         var controller = publisher == null ? null : publisher.fanoutOrNull();
         if (PackReceipts.mustDisconnect(required, mapped)) {
             if (controller != null) controller.abandon(id);
@@ -389,10 +363,6 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     @Override
     public void close() {
         closed = true;
-        PackHttpServer current = server;
-        if (current != null) {
-            current.close();
-        }
         publication.clear();
     }
 }

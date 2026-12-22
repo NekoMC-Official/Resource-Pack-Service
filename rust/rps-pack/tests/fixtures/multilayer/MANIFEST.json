@@ -1,0 +1,84 @@
+{
+  "minecraft": "26.3",
+  "pack": {
+    "min_format": 75,
+    "max_format": 97,
+    "pack_format": 97
+  },
+  "files": [
+    {
+      "filename": "layer-engine-obf.zip",
+      "bytes": 1164,
+      "sha1": "4dc2cb5c9b073afeecc57a3c29d00c3577d9b18f",
+      "priority": -100
+    },
+    {
+      "filename": "layer-overlay-base.zip",
+      "bytes": 1202,
+      "sha1": "b5076fa7725b4c9a220273e152039e6d069b42c9",
+      "priority": 0
+    },
+    {
+      "filename": "layer-overlay-delta.zip",
+      "bytes": 1121,
+      "sha1": "711367a13d554b95665cb7f0c73b376971756be7",
+      "priority": 100
+    },
+    {
+      "filename": "layer-path-conflict.zip",
+      "bytes": 983,
+      "sha1": "4c8524d97b3381bfc1cb72568bc43eaad028c338",
+      "priority": 200
+    },
+    {
+      "filename": "layer-bad-mcmeta.zip",
+      "bytes": 307,
+      "sha1": "15d05f0ee11229734fc5a888521a96b787f6cd73",
+      "priority": 200
+    }
+  ],
+  "expected_merge": {
+    "inputs": [
+      "layer-engine-obf.zip",
+      "layer-overlay-base.zip",
+      "layer-overlay-delta.zip"
+    ],
+    "result": "accept",
+    "conflicts": [],
+    "metadata": "Write one pack.mcmeta compatible with the specified format range.",
+    "atlas": {
+      "path": "assets/minecraft/atlases/blocks.json",
+      "merge": "union of sources",
+      "resources": [
+        "engine_sample:item/t6b3nj",
+        "overlay_sample:item/preset_a"
+      ]
+    },
+    "items": [
+      "engine_sample:q8mv2z",
+      "overlay_sample:preset_a",
+      "overlay_sample:custom_01"
+    ],
+    "marker": "content-marker.txt",
+    "missing_references": []
+  },
+  "negative_cases": [
+    {
+      "inputs": [
+        "layer-overlay-base.zip",
+        "layer-path-conflict.zip"
+      ],
+      "result": "reject",
+      "path": "assets/overlay_sample/items/preset_a.json",
+      "reason": "Conflicting whole-file item definition. Warn and block silent overwrite."
+    },
+    {
+      "inputs": [
+        "layer-bad-mcmeta.zip"
+      ],
+      "result": "reject",
+      "path": "pack.mcmeta",
+      "reason": "Legacy pack_format 15 only. Missing min_format and max_format for 26.3."
+    }
+  ]
+}

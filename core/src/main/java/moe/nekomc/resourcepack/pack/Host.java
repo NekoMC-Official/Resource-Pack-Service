@@ -13,6 +13,8 @@ import moe.nekomc.resourcepack.api.PackStatus;
  */
 public interface Host {
 
+    default boolean active() { return true; }
+
     void rebuild(boolean announce);
 
     /** 发起构建并等待本轮（或合并后的下一轮）结果。 */

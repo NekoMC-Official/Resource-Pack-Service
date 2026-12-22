@@ -5,7 +5,7 @@ provider:
   # 它不改变客户端弹什么框：客户端是否弹窗由玩家在该服务器条目的
   # 「Server Resource Packs」（提示 / 已启用 / 已禁用）决定。档位为「已禁用」且
   # announce-required=false 时，客户端不弹窗、静默回 DECLINED，然后被这里断开。
-  # 对所有来源、所有玩家、所有推送路径生效；false 时玩家下次进服仍会再推。
+  # 通道可分别覆盖此策略。false 时玩家下次进服仍会再推。
   required: false
   # 是否把“必需”标记随资源包发给客户端；不写＝跟随 required，显式 true/false 覆盖。
   # true：客户端即使档位为「已禁用」也会弹必装框（Proceed / Disconnect），
@@ -24,6 +24,11 @@ merge:
     binary: "bin/rps-pack"
     timeout-ms: 60000
   json-merge: true
+  # 星号可以跨目录匹配，如 ["assets/*/items/*.json", "assets/*/models/*.json"]
+  protect-paths: []
+  protected-conflict: warn
+  # 可选，要求每个来源与合成包的格式区间都覆盖指定主版本
+  # target-format: 97
   # 结构混淆：light 让常规解压工具打不开，客户端照常读取；off 关闭。
   protect:
     mode: off
@@ -100,13 +105,20 @@ community:
     require-https: true
     pin-sha1: ""
 
-sources:
-  - id: "bettermodel/base"
-    enabled: true
-    path: "plugins/BetterModel/build.zip"
-    priority: -100
-    namespaces:
-      - "bettermodel"
+sources: []
+
+# 未声明的通道不启用，default 始终可用并继承顶层 sources
+# channels:
+#   extra:
+#     enabled: true
+#     required: false
+#     announce-required: false
+#     push-mode: force
+#     prompt: "下载附加资源"
+#     sources:
+#       - {id: layer, path: packs/extra.zip, priority: 10}
+# reconcile:
+#   managed-channels: [default, extra]
 
 watch:
   enabled: true

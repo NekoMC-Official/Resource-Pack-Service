@@ -42,7 +42,9 @@ public final class BukkitConfigSource implements ConfigSource {
 
     @Override
     public Object get(String path) {
-        return config.get(path);
+        Object value = config.get(path);
+        return value instanceof org.bukkit.configuration.ConfigurationSection section
+                ? section.getValues(false) : value;
     }
 
     @Override

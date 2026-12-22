@@ -75,8 +75,12 @@ public interface PackDelivery {
         public void clear() { current = new PackTarget("", ""); }
 
         public Runnable prepare(PackHttpServer server, String url, String sha1) {
+            return prepare(server, PackChannel.DEFAULT, url, sha1);
+        }
+
+        public Runnable prepare(PackHttpServer server, PackChannel channel, String url, String sha1) {
             var next = new PackTarget(url, sha1);
-            Runnable activate = server == null ? null : server.prepare(url, sha1);
+            Runnable activate = server == null ? null : server.prepare(channel, url, sha1);
             return () -> {
                 if (activate != null) activate.run();
                 if (!next.equals(current)) current = next;

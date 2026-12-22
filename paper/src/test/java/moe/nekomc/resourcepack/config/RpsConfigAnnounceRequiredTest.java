@@ -22,6 +22,43 @@ class RpsConfigAnnounceRequiredTest {
     }
 
     @Test
+    void nativeSectionsPreserveChannelKeysAndUuidMapping() throws Exception {
+        var config = new YamlConfiguration();
+        var id = java.util.UUID.randomUUID();
+        config.loadFromString("""
+                channels:
+                  demo:
+                    uuid: '%s'
+                    required: true
+                    sources: [{id: demo, path: demo.zip}]
+                reconcile:
+                  managed-channels: {demo: '%s'}
+                """.formatted(id, id));
+        var plan = RpsConfig.loadChannels(new BukkitConfigSource(config), Paths.get("."), null);
+        var demo = plan.getActive().get("demo");
+        assertEquals(id, demo.getChannel().uuid());
+        assertEquals(true, demo.announceRequired());
+        assertEquals("demo", demo.sources().getFirst().id());
+        assertEquals(java.util.Set.of(id), plan.getManaged());
+    }
+
+    @Test
+    void eventKeepsLegacyConstructorAndReportsCustomIdentity() {
+        var player = java.util.UUID.randomUUID();
+        var status = moe.nekomc.resourcepack.api.PackStatus.LOADED;
+        var legacy = new moe.nekomc.resourcepack.api.PackStatusEvent(player, status, "hash");
+        assertEquals("default", legacy.channel());
+        assertEquals(moe.nekomc.resourcepack.pack.PackChannel.DEFAULT.uuid(), legacy.packUuid());
+        var id = java.util.UUID.randomUUID();
+        var event = new moe.nekomc.resourcepack.api.PackStatusEvent(player, status, "hash", "extra", id);
+        assertEquals("extra", event.channel());
+        assertEquals(id, event.packUuid());
+        assertEquals(legacy.playerId(), event.playerId());
+        assertEquals(legacy.status(), event.status());
+        assertEquals(legacy.sha1(), event.sha1());
+    }
+
+    @Test
     void missingKeyFollowsRequired() {
         assertEquals(true, load(true, null).announceRequired());
         assertEquals(true, load(true, null).required());

@@ -14,6 +14,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -27,7 +29,7 @@ import java.util.logging.Logger;
 import moe.nekomc.resourcepack.core.Hashing;
 import moe.nekomc.resourcepack.pack.PackChannel;
 
-/** 仅提供当前通道的摘要地址、兼容地址或已签发的水印变体。 */
+/** 各通道共用监听端口和带宽，仅默认通道提供兼容地址。 */
 public final class PackHttpServer implements AutoCloseable {
 
     private static final String THREAD_PREFIX = "rps-http-";
@@ -52,11 +54,11 @@ public final class PackHttpServer implements AutoCloseable {
     private final AtomicLong rejected = new AtomicLong();
     // null 表示首轮尚未就绪，file 为 null 表示已发布空态。
     private record Publication(Path file, String url, String sha1, String originalDigest) {}
-    private volatile Publication publication;
+    private final Map<String, Publication> publications = new HashMap<>();
+    private final Map<String, WatermarkService> watermarks = new HashMap<>();
     private volatile HttpServer server;
     private volatile ExecutorService executor;
     private volatile int actualPort = -1;
-    private volatile WatermarkService watermark;
     private volatile String variantPath = "/pack/v/";
 
     public PackHttpServer(Path zipFile, String bind, int port, String urlPath) {
@@ -75,7 +77,7 @@ public final class PackHttpServer implements AutoCloseable {
     public PackHttpServer(Path zipFile, String bind, int port, String urlPath, int maxConcurrent,
                           long egressBytesPerSecond, boolean serveBeforeReady) {
         this.zipFile = zipFile;
-        if (serveBeforeReady) publication = new Publication(zipFile, "", "", "");
+        if (serveBeforeReady) publications.put("default", new Publication(zipFile, "", "", ""));
         this.bind = bind == null || bind.isBlank() ? "0.0.0.0" : bind.trim();
         // 端口合法性留到 start 里检查：那里能把失败统一转成 IOException，由调用方降级而不是让插件半死。
         this.configuredPort = port;
@@ -149,7 +151,12 @@ public final class PackHttpServer implements AutoCloseable {
 
     /** 设置水印服务与变体路径；传 null 关闭变体路由。 */
     public synchronized void setWatermark(WatermarkService service, String path) {
-        this.watermark = service;
+        setWatermark(PackChannel.DEFAULT, service, path);
+    }
+
+    public synchronized void setWatermark(PackChannel channel, WatermarkService service, String path) {
+        watermarks.put(channel.id(), service);
+        Publication publication = publications.get(channel.id());
         String normalized = path == null ? "/pack/v/" : path.trim();
         if (normalized.isEmpty()) {
             normalized = "/pack/v/";
@@ -166,8 +173,13 @@ public final class PackHttpServer implements AutoCloseable {
         }
     }
 
-    public WatermarkService watermark() {
-        return watermark;
+    public synchronized void retire(String id) {
+        publications.remove(id);
+        watermarks.remove(id);
+    }
+
+    public synchronized WatermarkService watermark() {
+        return watermarks.get("default");
     }
 
     public String variantPath() {
@@ -176,8 +188,16 @@ public final class PackHttpServer implements AutoCloseable {
 
     /** 生成某个变体的绝对地址；baseUrl 为空时退回相对路径。 */
     public String variantUrl(String sha1) {
-        String path = variantPath + (sha1 == null ? "" : sha1);
-        Publication selected = publication;
+        return variantUrl(PackChannel.DEFAULT, sha1);
+    }
+
+    private String variantPrefix(String id) {
+        return "default".equals(id) ? variantPath : variantPath + id + "/";
+    }
+
+    public synchronized String variantUrl(PackChannel channel, String sha1) {
+        String path = variantPrefix(channel.id()) + (sha1 == null ? "" : sha1);
+        Publication selected = publications.get(channel.id());
         String base = selected == null ? "" : selected.url();
         if (base == null || base.isBlank()) {
             return path;
@@ -187,7 +207,7 @@ public final class PackHttpServer implements AutoCloseable {
             if (uri.getScheme() != null && uri.getAuthority() != null) {
                 String prefix = "";
                 String publicPath = uri.getRawPath();
-                String route = PackChannel.DEFAULT.path(selected.sha1());
+                String route = channel.path(selected.sha1());
                 if (publicPath.endsWith(route)) {
                     prefix = publicPath.substring(0, publicPath.length() - route.length());
                 } else if (publicPath.endsWith(urlPath)) {
@@ -205,8 +225,11 @@ public final class PackHttpServer implements AutoCloseable {
         return path;
     }
 
-    private boolean isVariantPath(String path) {
-        return path != null && path.startsWith(variantPath) && path.length() > variantPath.length();
+    private String routeId(String path) {
+        int start = path.startsWith(variantPath) ? variantPath.length()
+                : path.startsWith("/packs/") ? "/packs/".length() : -1;
+        int end = start < 0 ? -1 : path.indexOf('/', start);
+        return end < 0 ? "default" : path.substring(start, end);
     }
 
     private void handle(HttpExchange exchange) throws IOException {
@@ -226,16 +249,19 @@ public final class PackHttpServer implements AutoCloseable {
             boolean immutable;
             // 选路与打开句柄之间不能切版或清理旧文件。网络传输在锁外进行。
             synchronized (this) {
-                selected = publication;
+                String id = routeId(path);
+                selected = publications.get(id);
                 if (selected == null) {
-                    exchange.sendResponseHeaders(503, -1);
+                    exchange.sendResponseHeaders("default".equals(id) ? 503 : 404, -1);
                     return;
                 }
-                WatermarkService service = watermark;
+                WatermarkService service = watermarks.get(id);
                 boolean marked = service != null && service.enabled();
-                variant = marked && isVariantPath(path) ? service.find(path.substring(variantPath.length())) : null;
-                immutable = !selected.sha1().isEmpty() && path.equals(PackChannel.DEFAULT.path(selected.sha1()));
-                if (selected.file() == null || (marked ? variant == null : !immutable && !urlPath.equals(path))) {
+                String prefix = variantPrefix(id);
+                variant = marked && path.startsWith(prefix) ? service.find(path.substring(prefix.length())) : null;
+                immutable = !selected.sha1().isEmpty() && path.equals("/packs/" + id + "/" + selected.sha1() + ".zip");
+                boolean alias = "default".equals(id) && urlPath.equals(path);
+                if (selected.file() == null || (marked ? variant == null : !immutable && !alias)) {
                     exchange.sendResponseHeaders(404, -1);
                     return;
                 }
@@ -427,22 +453,27 @@ public final class PackHttpServer implements AutoCloseable {
     }
 
     public synchronized void publish(String url, String sha1) {
-        prepare(url, sha1, true).run();
+        prepare(PackChannel.DEFAULT, url, sha1, true).run();
     }
 
     synchronized Runnable prepare(String url, String sha1) {
-        // 冷启动可选的旧别名必须在替换前关闭，避免它跟随尚未提交的文件。
-        if (publication != null && zipFile.equals(publication.file())) publication = null;
-        return prepare(url, sha1, false);
+        return prepare(PackChannel.DEFAULT, url, sha1);
     }
 
-    private Runnable prepare(String url, String sha1, boolean allowAlias) {
+    synchronized Runnable prepare(PackChannel channel, String url, String sha1) {
+        Publication publication = publications.get(channel.id());
+        // 冷启动可选的旧别名必须在替换前关闭，避免它跟随尚未提交的文件。
+        if (publication != null && zipFile.equals(publication.file())) publications.remove(channel.id());
+        return prepare(channel, url, sha1, false);
+    }
+
+    private Runnable prepare(PackChannel channel, String url, String sha1, boolean allowAlias) {
         String digest = sha1 == null ? "" : sha1.toLowerCase(Locale.ROOT);
         Path file = null;
         String original = "";
         if (!digest.isBlank()) {
             if (Sha1Hex.toBytes(digest) == null) throw new IllegalArgumentException("无效的 SHA-1");
-            file = PackChannel.DEFAULT.file(zipFile.toAbsolutePath().getParent(), digest);
+            file = channel.file(zipFile.toAbsolutePath().getParent(), digest);
             if (!Files.isRegularFile(file)) {
                 if (!allowAlias) throw new IllegalStateException("找不到已校验的资源包：" + digest);
                 file = zipFile;
@@ -454,12 +485,12 @@ public final class PackHttpServer implements AutoCloseable {
             }
         }
         Publication next = new Publication(file, url == null ? "" : url, digest, original);
-        WatermarkService service = watermark;
+        WatermarkService service = watermarks.get(channel.id());
         Runnable reset = service == null ? null : service.prepareReset(file, digest);
         return () -> {
             synchronized (this) {
                 if (reset != null) reset.run();
-                publication = next;
+                publications.put(channel.id(), next);
             }
         };
     }
@@ -480,14 +511,14 @@ public final class PackHttpServer implements AutoCloseable {
     }
 
     /** 最近一次发布的摘要；状态页用来对照。 */
-    public String sha1() {
-        Publication value = publication;
+    public synchronized String sha1() {
+        Publication value = publications.get("default");
         return value == null ? "" : value.sha1();
     }
 
     /** 最近一次发布的下载地址，仅用于状态显示。 */
-    public String lastUrl() {
-        Publication value = publication;
+    public synchronized String lastUrl() {
+        Publication value = publications.get("default");
         return value == null ? "" : value.url();
     }
 

@@ -196,9 +196,6 @@ impl SourceReader {
                         .unwrap_or_else(|_| "<未知>".to_string())
                 ));
             }
-            if entry.is_dir() {
-                continue;
-            }
             let name = entry
                 .name()
                 .map_err(|error| {
@@ -210,6 +207,9 @@ impl SourceReader {
             validate_entry_name(&name).map_err(|problem| {
                 MergeError::new(format!("来源 {source_id} 条目 {name} 不安全：{problem}"))
             })?;
+            if entry.is_dir() {
+                continue;
+            }
             let size = entry.size();
             let method = match entry.compression() {
                 CompressionMethod::Stored => Some(0),
@@ -536,7 +536,10 @@ pub fn validate_entry_name(name: &str) -> std::result::Result<(), &'static str> 
     if bytes[0] == b'/' || bytes[0] == b'\\' {
         return Err("条目名以 / 开头（绝对路径）");
     }
-    if name.split(['/', '\\']).any(|segment| segment == "..") {
+    if name.contains('\\') {
+        return Err("条目名包含反斜杠，请使用 / 分隔路径");
+    }
+    if name.split('/').any(|segment| segment == "..") {
         return Err("条目名包含 ..（zip slip）");
     }
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {

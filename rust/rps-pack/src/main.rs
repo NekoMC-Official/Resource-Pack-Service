@@ -45,12 +45,38 @@ fn run_merge(args: &[String]) {
         }
     };
 
-    let request: Request = match serde_json::from_str(&input) {
+    let mut request: Request = match serde_json::from_str(&input) {
         Ok(request) => request,
         Err(error) => fail(&format!("请求 JSON 解析失败: {error}")),
     };
 
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut flags = args[1..].iter();
+    while let Some(key) = flags.next() {
+        let value = flags
+            .next()
+            .filter(|v| !v.starts_with("--"))
+            .unwrap_or_else(|| fail(&format!("{key} 缺少参数")));
+        match key.as_str() {
+            "--request" | "--output" => {}
+            "--protect-path" => request.protect_paths.push(value.clone()),
+            "--protected-conflict" => {
+                request.protected_conflict = Some(match value.as_str() {
+                    "warn" => rps_pack::model::ProtectedConflict::Warn,
+                    "error" => rps_pack::model::ProtectedConflict::Error,
+                    _ => fail("--protected-conflict 必须是 warn 或 error"),
+                })
+            }
+            "--target-format" => {
+                request.target_format = Some(
+                    value
+                        .parse()
+                        .unwrap_or_else(|_| fail("--target-format 必须是正整数")),
+                )
+            }
+            _ => fail(&format!("未知参数 {key}")),
+        }
+    }
     match rps_pack::merge(&request, &project_root, &output) {
         Ok(report) => {
             let line = match serde_json::to_string(&report) {

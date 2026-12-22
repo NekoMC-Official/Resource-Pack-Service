@@ -7,8 +7,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.net.URI;
 import java.time.Instant;
@@ -16,9 +14,6 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
-import moe.nekomc.resourcepack.api.BuildResult;
-import moe.nekomc.resourcepack.api.PackSource;
-import moe.nekomc.resourcepack.api.PackStatus;
 import moe.nekomc.resourcepack.api.ResourcePackService;
 import moe.nekomc.resourcepack.command.CommandHost;
 import moe.nekomc.resourcepack.command.RpsCommand;
@@ -29,15 +24,11 @@ import moe.nekomc.resourcepack.core.EngineConfig;
 import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
-import moe.nekomc.resourcepack.delivery.PackHttpServer;
-import moe.nekomc.resourcepack.delivery.WatermarkService;
 import moe.nekomc.resourcepack.delivery.PackPusher;
 import moe.nekomc.resourcepack.delivery.PackReceipts;
-import moe.nekomc.resourcepack.pack.Host;
-import moe.nekomc.resourcepack.pack.HostStatus;
+import moe.nekomc.resourcepack.pack.ChannelManager;
 import moe.nekomc.resourcepack.pack.PackHost;
 import moe.nekomc.resourcepack.pack.PackPublisher;
-import moe.nekomc.resourcepack.pack.PackSnapshot;
 import moe.nekomc.resourcepack.pack.CommunityUpdater;
 import moe.nekomc.resourcepack.pack.RemoteUpdateResult;
 import moe.nekomc.resourcepack.pack.SelectionContext;
@@ -48,8 +39,6 @@ import moe.nekomc.resourcepack.platform.BukkitPlayerRef;
 import moe.nekomc.resourcepack.platform.FoliaScheduler;
 import moe.nekomc.resourcepack.platform.PlayerRef;
 import moe.nekomc.resourcepack.platform.Scheduler;
-import moe.nekomc.resourcepack.watch.SourceWatcher;
-import org.bukkit.Server;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.ServicePriority;
@@ -65,15 +54,7 @@ import org.bukkit.plugin.java.JavaPlugin;
  */
 public final class ResourcePackServicePlugin extends JavaPlugin implements PackHost, CommandHost {
 
-    private volatile RpsConfig config;
-    private EngineConfig engineConfig;
-    private final SourceRegistry registry = new SourceRegistry();
-    private StateStore stateStore;
-    private volatile PackPublisher publisher;
-    private volatile PackPusher delivery;
-    private final PackReceipts receipts = new PackReceipts();
-    private SourceWatcher watcher;
-    private RegisteredSources registeredSources;
+    private final ChannelManager channels = new ChannelManager(this);
     private CommunityBindingListener communityListener;
     private volatile CommunityUpdater communityUpdater;
     private volatile ScheduledTask communityTask;
@@ -84,64 +65,6 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     public void onEnable() {
         migrateLegacyDataFolder();
         saveDefaultConfig();
-        registeredSources = new RegisteredSources(this::currentRegistry, new Host() {
-            @Override
-            public void rebuild(boolean announce) {
-                PackPublisher current = publisher;
-                if (current != null) {
-                    current.rebuild(announce);
-                }
-            }
-
-            @Override
-            public HostStatus status() {
-                PackPublisher current = publisher;
-                if (current == null) {
-                    return HostStatus.empty();
-                }
-                PackSnapshot snapshot = current.snapshot();
-                return new HostStatus(snapshot.version(), snapshot.url(), snapshot.sha1());
-            }
-
-            @Override
-            public CompletableFuture<BuildResult> rebuildAsync(boolean announce) {
-                PackPublisher current = publisher;
-                if (current == null) {
-                    return CompletableFuture.completedFuture(BuildResult.unavailable("发布器尚未就绪"));
-                }
-                return current.rebuildAsync(announce);
-            }
-
-            @Override
-            public BuildResult snapshot() {
-                PackPublisher current = publisher;
-                return current == null ? BuildResult.unavailable("发布器尚未就绪") : current.buildResult();
-            }
-
-            @Override
-            public PackStatus status(UUID player) {
-                PackPusher current = delivery;
-                return current == null ? PackStatus.UNKNOWN : current.status(player);
-            }
-
-            @Override
-            public String hashOf(UUID player) {
-                PackPusher current = delivery;
-                return current == null ? null : current.hashOf(player);
-            }
-
-            @Override
-            public String lastError() {
-                PackPublisher current = publisher;
-                return current == null ? null : current.buildResult().error();
-            }
-
-            @Override
-            public int push(UUID player, boolean force) {
-                PackPusher current = delivery;
-                return current == null ? 0 : current.push(player, force);
-            }
-        });
         reload();
         PluginCommand command = getCommand("rps");
         if (command == null) {
@@ -151,7 +74,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
             command.setExecutor(bridge);
             command.setTabCompleter(bridge);
         }
-        getServer().getServicesManager().register(ResourcePackService.class, registeredSources, this, ServicePriority.Normal);
+        getServer().getServicesManager().register(ResourcePackService.class, registeredSources(), this, ServicePriority.Normal);
         communityListener = new CommunityBindingListener(this);
         getServer().getPluginManager().registerEvents(communityListener, this);
         getLogger().info("资源包服务已启动");
@@ -159,149 +82,52 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     @Override
     public void onDisable() {
-        // 先作废当前发布器：在途构建不会在关闭过程中继续写输出目录。
-        PackPublisher current = publisher;
-        if (current != null) {
-            current.supersede();
-        }
+        channels.close();
         if (communityListener != null) {
             org.bukkit.event.HandlerList.unregisterAll(communityListener);
             communityListener = null;
         }
         stopRemote();
-        stopWatcher();
-        stopDelivery();
         getServer().getServicesManager().unregisterAll(this);
         getLogger().info("资源包服务已停止");
     }
 
     /** 重载配置并重建整条链路；命令与文件监听都走这里。 */
     public synchronized void reload() {
-        reloadConfig();
-        Path serverRoot = getServer().getWorldContainer().toPath().toAbsolutePath().normalize();
-        Path dataFolder = getDataFolder().toPath();
-        RpsConfig next = RpsConfig.load(new BukkitConfigSource(getConfig()), serverRoot, null);
-        EngineConfig engine = EngineConfig.load(new BukkitConfigSource(getConfig()), dataFolder);
-        if (stateStore == null) stateStore = new StateStore(dataFolder.resolve("state.json"));
-        stopWatcher();
-        PackPublisher previous = publisher;
-        if (previous != null) {
-            previous.supersede();
+        var yaml = new org.bukkit.configuration.file.YamlConfiguration();
+        try {
+            yaml.load(new File(getDataFolder(), "config.yml"));
+        } catch (IOException | org.bukkit.configuration.InvalidConfigurationException error) {
+            throw new IllegalArgumentException("config.yml 读取失败：" + error.getMessage(), error);
         }
-        stopDelivery();
-        config = next;
-        engineConfig = engine;
-        registry.replaceConfig(config.sources());
-        startDelivery();
-        publisher = new PackPublisher(this);
+        var source = new BukkitConfigSource(yaml);
+        var plan = RpsConfig.loadChannels(source, serverRoot(), null);
+        channels.reload(plan, EngineConfig.load(source, dataFolder()), (runtime, http) -> new PackPusher(this, runtime, http), uuid -> {
+            for (Player player : getServer().getOnlinePlayers()) {
+                player.getScheduler().execute(this, () -> {
+                    if (!player.isOnline()) return;
+                    channels.withdrawRetired(uuid, player.getUniqueId(), player, new PackReceipts.Route(
+                            player::isOnline, () -> player.removeResourcePack(uuid),
+                            task -> player.getScheduler().execute(this, task, null, PackReceipts.TIMEOUT_TICKS), null));
+                }, null, 1L);
+            }
+        });
+        for (var runtime : channels.all()) {
+            var listener = (PackPusher) runtime.delivery();
+            listener.listen();
+        }
         // 先把社区来源灌进新发布器再做第一次构建，避免旧来源先构建出一版。
         try {
             refreshCommunity(false);
         } catch (Throwable error) {
             getLogger().warning("社区资源包刷新失败，按空集合继续：" + error.getMessage());
         }
-        publisher.rebuild(true);
+        channels.rebuild();
         startRemote();
-        startWatcher();
     }
 
-    private void startDelivery() {
-        PackHttpServer server = null;
-        if (config.deliveryHttpEnabled()) {
-            PackHttpServer candidate = new PackHttpServer(
-                    config.outputDir().resolve("merged.zip"),
-                    config.deliveryHttpBind(),
-                    config.deliveryHttpPort(),
-                    config.deliveryHttpPath(),
-                    config.deliveryHttpMaxConcurrent(),
-                    config.deliveryHttpEgressKbps() * 1024L, config.serveBeforeReady());
-            try {
-                candidate.start();
-                server = candidate;
-                getLogger().info("下载出口已启动：" + candidate.bind() + ":" + candidate.port() + candidate.urlPath());
-            } catch (IOException exception) {
-                getLogger().severe("下载出口启动失败（" + config.deliveryHttpBind() + ":" + config.deliveryHttpPort()
-                        + "）：" + exception.getMessage());
-            }
-        }
-        if (server == null && config.deliveryPublicUrl().isBlank()) {
-            getLogger().severe("self 模式需要 HTTP 出口或手工设置 delivery.http.public-url");
-        }
-        WatermarkService watermark = new WatermarkService(
-                getDataFolder().toPath(),
-                config.deliveryWatermarkMode(),
-                config.deliveryWatermarkSecret(),
-                config.deliveryWatermarkLedgerBytes(),
-                getLogger());
-        if (server != null) {
-            server.setWatermark(watermark, config.deliveryHttpVariantPath());
-        }
-        PackPusher pusher = new PackPusher(
-                this, server, receipts,
-                config.deliveryJoinDelayTicks(),
-                config.deliveryStatusFeedback(),
-                config.required(),
-                config.announceRequired(),
-                config.prompt(),
-                config.rejectMessage());
-        pusher.setWatermark(watermark);
-        delivery = pusher;
-        getServer().getPluginManager().registerEvents(pusher, this);
-    }
-
-    private void stopDelivery() {
-        PackPusher current = delivery;
-        delivery = null;
-        if (current != null) {
-            current.close();
-        }
-    }
-
-    private void startWatcher() {
-        if (!config.watchEnabled()) {
-            return;
-        }
-        SourceWatcher created = new SourceWatcher(this, config.watchSeconds(), this::watchedPaths, () -> {
-            PackPublisher current = publisher;
-            if (current == null) {
-                return;
-            }
-            getLogger().info("检测到来源文件变化，开始重新合成");
-            current.rebuild(true);
-        });
-        created.start();
-        watcher = created;
-    }
-
-    private void stopWatcher() {
-        SourceWatcher current = watcher;
-        watcher = null;
-        if (current != null) {
-            current.stop();
-        }
-    }
-
-    private List<Path> watchedPaths() {
-        List<Path> paths = new ArrayList<>();
-        SourceRegistry current = registry;
-        if (current != null) {
-            for (PackSource source : current.ordered()) {
-                Path file = source.file();
-                if (file != null && !paths.contains(file)) {
-                    paths.add(file);
-                }
-            }
-        }
-        PackPublisher currentPublisher = publisher;
-        if (currentPublisher != null) {
-            for (ZipSource source : currentPublisher.communitySources()) {
-                Path file = source.file();
-                if (file != null && !paths.contains(file)) {
-                    paths.add(file);
-                }
-            }
-        }
-        return paths;
+    public ChannelManager channels() {
+        return channels;
     }
 
     /** 重新读取社区包目录并按已安装插件过滤；来源变化后立即重建一次。 */
@@ -315,11 +141,10 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
      * @param rebuild 设置完来源后是否立刻重建；reload 传 false，等配置全部就位后统一构建
      */
     public void refreshCommunity(boolean rebuild) {
-        PackPublisher current = publisher;
-        RpsConfig snapshot = config;
-        if (current == null || snapshot == null) {
-            return;
-        }
+        var runtime = channels.primaryOrNull();
+        if (runtime == null) return;
+        PackPublisher current = runtime.getPublisher();
+        RpsConfig snapshot = runtime.config();
         if (!snapshot.communityEnabled()) {
             // 社区关闭时清空来源，避免上一轮的社区包继续参与合成。
             boolean changed = current.setCommunitySources(List.of());
@@ -365,11 +190,10 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     /** 传入刚启停的插件，避免事件时刻 isEnabled 尚未翻转导致绑定判断滞后一轮。 */
     public void refreshCommunityOffThread(String changedPlugin, boolean removed) {
-        PackPublisher current = publisher;
-        RpsConfig snapshot = config;
-        if (current == null || snapshot == null) {
-            return;
-        }
+        var runtime = channels.primaryOrNull();
+        if (runtime == null) return;
+        PackPublisher current = runtime.getPublisher();
+        RpsConfig snapshot = runtime.config();
         if (!snapshot.communityEnabled()) {
             getServer().getGlobalRegionScheduler().run(this, task -> refreshCommunity(false));
             return;
@@ -392,7 +216,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
                 return;
             }
             getServer().getGlobalRegionScheduler().run(this, applied -> {
-                if (publisher != current || config != snapshot) {
+                if (channels.primaryOrNull() != runtime) {
                     return;
                 }
                 boolean changed = current.setCommunitySources(sources);
@@ -444,7 +268,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     }
 
     public Path communityDirectory() {
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         return snapshot == null ? getDataFolder().toPath().resolve("community") : snapshot.communityDir();
     }
 
@@ -466,7 +290,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     /** 启动远程索引轮询；默认关闭，配置打开才会发起网络请求。 */
     private void startRemote() {
         stopRemote();
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         if (snapshot == null || !snapshot.communityRemoteEnabled()) {
             return;
         }
@@ -554,7 +378,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     /** 远程索引状态，给 /rps community 显示。 */
     public String communityRemoteStatus() {
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         if (snapshot == null || !snapshot.communityRemoteEnabled()) {
             return "未启用";
         }
@@ -570,9 +394,6 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
             base += " · " + communityRemoteMessage;
         }
         return base;
-    }
-    private SourceRegistry currentRegistry() {
-        return registry;
     }
 
     @Override
@@ -598,7 +419,8 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     }
 
     public RpsConfig config() {
-        return config;
+        var runtime = channels.primaryOrNull();
+        return runtime == null ? null : runtime.config();
     }
 
     @Override
@@ -616,27 +438,28 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     }
 
     public EngineConfig engineConfig() {
-        return engineConfig;
+        return channels.primary().engineConfig();
     }
 
     public SourceRegistry registry() {
-        return registry;
+        return channels.primary().registry();
     }
 
     public StateStore stateStore() {
-        return stateStore;
+        return channels.primary().stateStore();
     }
 
     public PackPublisher publisher() {
-        return publisher;
+        var runtime = channels.primaryOrNull();
+        return runtime == null ? null : runtime.getPublisher();
     }
 
     public PackPusher delivery() {
-        return delivery;
+        return (PackPusher) channels.primary().delivery();
     }
 
     public RegisteredSources registeredSources() {
-        return registeredSources;
+        return channels.service();
     }
 
     /**

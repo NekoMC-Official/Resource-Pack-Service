@@ -14,7 +14,18 @@ pub enum Policy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtectedConflict {
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Request {
+    #[serde(default)]
+    pub protect_paths: Vec<String>,
+    pub protected_conflict: Option<ProtectedConflict>,
+    pub target_format: Option<i64>,
     /// `> 0` 时覆盖重建出的 pack_format；否则取格式区间交集的最大值。
     #[serde(default)]
     pub format: i64,
@@ -228,6 +239,7 @@ pub struct ConflictSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    pub guards_checked: bool,
     pub ok: bool,
     pub sha1: String,
     pub bytes: u64,

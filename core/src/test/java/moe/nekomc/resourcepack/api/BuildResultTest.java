@@ -20,6 +20,16 @@ class BuildResultTest {
     }
 
     @Test
+    void missingChannelIdentityUsesDeterministicDefaults() {
+        for (String channel : new String[]{null, " ", "extra"}) {
+            var result = new BuildResult(true, "", 0, "", 0, 0, null, 0, true, null, channel, null);
+            String id = "extra".equals(channel) ? "extra" : "default";
+            assertEquals(id, result.channel());
+            assertEquals(new moe.nekomc.resourcepack.pack.PackChannel(id).uuid(), result.packUuid());
+        }
+    }
+
+    @Test
     void unavailableIsNeverOk() {
         BuildResult result = BuildResult.unavailable("发布器已被替换");
 

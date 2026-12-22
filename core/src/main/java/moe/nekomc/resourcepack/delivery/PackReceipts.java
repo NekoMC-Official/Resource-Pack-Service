@@ -114,6 +114,7 @@ public final class PackReceipts {
                 return null;
             }
         }
+        if (attempt.withdrawn) return null;
         if (status != PackStatus.PENDING) {
             attempt.awaiting = false;
             if (queued != null) {

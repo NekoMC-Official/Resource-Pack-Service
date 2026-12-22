@@ -6,15 +6,16 @@ import java.nio.file.Path;
 import java.util.UUID;
 
 /** 通道身份及其在输出目录和下载地址里的固定位置。 */
-public record PackChannel(String id) {
+public record PackChannel(String id, UUID uuid) {
     public static final PackChannel DEFAULT = new PackChannel("default");
 
     public PackChannel {
-        if (!id.matches("[a-z0-9_-]+")) throw new IllegalArgumentException("非法通道名");
+        if (id == null || !id.matches("[a-z0-9_-]+")) throw new IllegalArgumentException("非法通道名：" + id);
+        if (uuid == null) uuid = UUID.nameUUIDFromBytes(("rps:channel:" + id).getBytes(StandardCharsets.UTF_8));
     }
 
-    public UUID uuid() {
-        return UUID.nameUUIDFromBytes(("rps:channel:" + id).getBytes(StandardCharsets.UTF_8));
+    public PackChannel(String id) {
+        this(id, null);
     }
 
     public String path(String sha1) {

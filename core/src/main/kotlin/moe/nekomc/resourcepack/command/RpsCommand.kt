@@ -47,6 +47,10 @@ class RpsCommand(private val plugin: CommandHost) {
             sender.sendMessage(PackMessages.error("你没有 rps." + sub + " 权限"))
             return true
         }
+        if (sub != "reload" && sub != "help" && plugin.publisher() == null) {
+            sender.sendMessage(PackMessages.error("服务未就绪，请检查配置后执行 /rps reload"))
+            return true
+        }
         when (sub) {
             "status" -> status(sender)
             "list" -> list(sender)
@@ -162,7 +166,7 @@ class RpsCommand(private val plugin: CommandHost) {
     private fun reload(sender: CommandSenderRef) {
         try {
             plugin.reload()
-        } catch (error: IllegalArgumentException) {
+        } catch (error: Exception) {
             sender.sendMessage(PackMessages.error("配置重载失败：" + (error.message ?: "配置参数无效")))
             return
         }
@@ -170,6 +174,17 @@ class RpsCommand(private val plugin: CommandHost) {
     }
 
     private fun push(sender: CommandSenderRef, args: List<String>) {
+        val channel = args.getOrNull(1)?.takeIf { it.startsWith("@") }?.drop(1)
+        if (channel != null) {
+            val player = sender.playerId
+            val runtime = plugin.channels()?.all()?.find { it.channel.id() == channel }
+            if (player != null && runtime != null && runtime.delivery().push(player, false) > 0) {
+                sender.sendMessage(PackMessages.ok("已为你重新加载通道 $channel"))
+            } else {
+                sender.sendMessage(PackMessages.warn("没有可向你推送的通道包"))
+            }
+            return
+        }
         val delivery = plugin.delivery()
         if (delivery == null) {
             sender.sendMessage(PackMessages.error("下发器还没就绪"))

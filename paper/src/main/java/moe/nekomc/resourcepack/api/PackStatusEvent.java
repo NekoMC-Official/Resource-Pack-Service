@@ -21,8 +21,19 @@ public final class PackStatusEvent extends Event {
     private final UUID playerId;
     private final PackStatus status;
     private final String sha1;
+    private final String channel;
+    private final UUID packUuid;
+
+    public String channel() { return channel; }
+    public UUID packUuid() { return packUuid; }
 
     public PackStatusEvent(UUID playerId, PackStatus status, String sha1) {
+        this(playerId, status, sha1, "default", moe.nekomc.resourcepack.pack.PackChannel.DEFAULT.uuid());
+    }
+
+    public PackStatusEvent(UUID playerId, PackStatus status, String sha1, String channel, UUID packUuid) {
+        this.channel = Objects.requireNonNull(channel, "channel");
+        this.packUuid = Objects.requireNonNull(packUuid, "packUuid");
         this.playerId = Objects.requireNonNull(playerId, "playerId");
         this.status = Objects.requireNonNull(status, "status");
         this.sha1 = sha1 == null ? "" : sha1;
