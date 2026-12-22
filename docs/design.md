@@ -145,8 +145,7 @@ ResourcePackService service = Bukkit.getServicesManager().load(ResourcePackServi
 | `lastError` | 最近一次构建失败原因；成功或尚未构建为 `null` |
 | `PackStatusEvent` | 在该玩家的 Folia 实体调度器触发，不参与取消；客户端回执已经发生后才发 |
 
-API 来源在 `/rps reload` 后由 `RegisteredSources.reapply` 重新投回新注册表，
-不需要插件重新注册。
+同名通道在 `/rps reload` 后沿用原有注册表和 API 句柄，动态来源无需重新注册。
 
 ## 4. 来源与层序
 
@@ -196,14 +195,14 @@ API 来源在 `/rps reload` 后由 `RegisteredSources.reapply` 重新投回新�
 单条 120 字符；`/rps conflicts` 默认只展示高严重度，`all` 展示全部，报告同时写入
 `conflicts.json`。
 
-`merge.protect-paths` 只对内容不同的整文件竞争生效，星号可跨目录。`merge.protected-conflict` 为 `warn` 时记录路径与来源后执行原策略，为 `error` 时终止本轮。两种进程模式传递相同的 `protect_paths`、`protected_conflict` 与 `target_format` 字段。
+`merge.protect-paths` 只对内容不同的整文件竞争生效，匹配区分大小写，星号可跨目录。ZIP 条目与规则均须使用 `/` 分隔路径。`merge.protected-conflict` 为 `warn` 时记录路径与来源后执行原策略，为 `error` 时终止本轮。两种进程模式传递相同的 `protect_paths`、`protected_conflict` 与 `target_format` 字段。
 
 ### 5.3 pack.mcmeta
 
 所有来源的 `pack.mcmeta` 都丢弃，由 rps-pack 重建：
 
 - `pack_format`：取所有来源声明范围的交集；交集为空则构建失败；
-- `min_format` 和 `max_format` 写入交集边界，下界小于 65 时也写 `supported_formats`；
+- `min_format` 和 `max_format` 按主、次版本求交集并写入边界，整数覆盖整个主版本，数组指定精确版本。下界小于 65 时也写 `supported_formats`；
 - `description`：取 `merge.description`。
 
 配置 `merge.target-format` 后，每个来源和输出的元数据都必须覆盖该主版本，指定的 `pack_format` 也须在交集内。未配置时来源可以不带 `pack.mcmeta`，视为不限制格式；只有所有来源都不带且请求里
@@ -220,7 +219,9 @@ API 来源在 `/rps reload` 后由 `RegisteredSources.reapply` 重新投回新�
 
 ## 6. 构建与换代
 
-`ChannelManager` 统一装配两端的通道表。每个 `ChannelRuntime` 独立持有来源表、服务句柄、状态文件、发布器、回执与推送队列。默认通道沿用原状态文件，其它通道写入 `channels/<id>/state.json`。重载先校验配置和 UUID，配置未变的通道继续使用现有实例。下线时取消监听与推送、摘除路由并撤回在线玩家的旧 UUID。
+`ChannelManager` 统一装配两端的通道表。每个 `ChannelRuntime` 独立持有来源表、服务句柄、状态文件、发布器与推送队列。管理器按资源包 UUID 保留每条玩家连接的回执，通道下线或改名时通过同一队列撤包，退出时清理该玩家的全部回执。默认通道沿用原状态文件，其它通道写入 `channels/<id>/state.json`。重载先校验配置和 UUID，配置未变的通道继续使用现有实例。下线时取消监听与推送、摘除路由并撤回在线玩家的旧 UUID。
+
+进服时，尚未发布可用包的受管 UUID 仍在撤包差集中。首建成功后补推给仍在线的玩家。
 
 `PackPublisher` 合并同通道重复请求，跨实例串行写入。发布顺序如下。
 

@@ -199,9 +199,9 @@ reconcile:
 ~~~
 
 - ID 匹配 `[a-z0-9_-]+`。`default` 常驻。通道继承 `provider` 和 `push.mode`，可单独改写上例各项及 `reject-message`。通道显式设置 `required` 时，未写的 `announce-required` 跟随该值。
-- 进服时每个已发布的非空通道都推送。示例中本服未启用 `seasonal`，会按它的 UUID 撤包。返回启用了该通道的服务器会重新收到它。只把本服务负责的 ID 放入托管清单，清单本身不会创建通道。
+- 进服时每个已发布的非空通道都推送。受管通道还没有可用包时先撤回旧 UUID，首建成功后再补推给仍在线的玩家。示例中本服未启用 `seasonal`，会按它的 UUID 撤包。返回启用了该通道的服务器会重新收到它。只把本服务负责的 ID 放入托管清单，清单本身不会创建通道。
 - UUID 默认由 UTF-8 字符串 `rps:channel:<id>` 经 `UUID.nameUUIDFromBytes` 生成。可设 `channels.extra.uuid`。其它服务器只需在 `reconcile.managed-channels` 改用映射，例如 `{default: "", extra: "b8c72f14-8cab-45c5-b55a-c40d2e014410"}`。空串沿用本地配置或确定性 UUID。全网同名通道应使用相同 UUID，不同 ID 不得共用 UUID。
-- `/rps reload` 校验配置后增删通道。ID、UUID、策略或地址无效时保留原配置。下线会撤掉原 UUID，清空来源会关闭该通道下载并撤包。普通命令面向 `default`，玩家可用 `/rps push @extra` 重新加载附加包。
+- `/rps reload` 校验配置后增删通道。遇到非法配置（如 ID、UUID、策略或地址无效）时拒绝重载并保留原配置。下线会撤掉原 UUID，清空来源会关闭该通道下载并撤包。普通命令面向 `default`，玩家可用 `/rps push @extra` 重新加载附加包。
 - 通道之间独立发布，`priority` 只控制同一通道内的合并顺序。需要确定覆盖次序的来源应放在一起。
 
 ### provider
@@ -217,9 +217,9 @@ reconcile:
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `merge.protect-paths` | `[]` | 按 ZIP 路径匹配整文件竞争，`*` 可跨目录。示例 `["assets/*/items/*.json", "assets/*/models/*.json"]` |
+| `merge.protect-paths` | `[]` | 按 ZIP 路径区分大小写匹配整文件竞争，拒绝反斜杠，`*` 可跨目录。示例 `["assets/*/items/*.json", "assets/*/models/*.json"]` |
 | `merge.protected-conflict` | `warn` | `warn` 报出路径和来源后继续原有策略，`error` 在覆盖前拒绝。相同内容仍去重 |
-| `merge.target-format` | 未设置 | 如 `97`，校验每个来源与产物的 `pack.mcmeta` 都覆盖指定主版本。缺失或不兼容时拒绝发布 |
+| `merge.target-format` | 未设置 | 如 `97`，校验每个来源与产物的 `pack.mcmeta` 都覆盖指定主版本。按主、次版本求交集，缺失或不兼容时拒绝发布 |
 | `merge.policy` | `override` | 路径冲突策略：`override` / `strict` / `first` |
 | `merge.rust.binary` | `bin/rps-pack` | 合并器路径；留空或不存在时用 jar 内置的那份 |
 | `merge.rust.timeout-ms` | `60000` | 单次合并超时，最小 5000 |
@@ -423,6 +423,8 @@ public final class PackListener implements Listener {
 
 以 `BuildResult.ok()` 判断发布是否成功。异步构建在内置 HTTP 切换后完成，合并失败时保留上一次发布的快照并填写 `error`。撤回时即使状态写盘失败也会封闭内置下载，调用方应在排除故障后重试。
 `revision()` 每次发布递增，缓存命中时保持不变。`version()` 只在内容变化时递增。
+`BuildResult` 保留原有七参和十参构造器。反射调用请按参数类型签名查找构造器，避免依赖枚举顺序。当前 record 有十二个组件，使用解构模式时需相应更新。
+
 `BuildResult` 和 Paper 的 `PackStatusEvent` 都提供 `channel()` 与 `packUuid()`，`includedSources()` 是来源 ID 到实际 SHA-1 的只读映射。
 `empty()` 表示已发布空态，地址和摘要为空串、条目数和字节数为零，来源映射为空。
 客户端回执只包含通道 UUID 和状态。同一连接上每个通道分别等待自己的回执，期间的重推和撤包只保留最新请求。
