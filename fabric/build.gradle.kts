@@ -25,8 +25,8 @@ dependencies {
     include("org.jetbrains.kotlin:kotlin-stdlib:2.4.21")
 
     // 配置解析：Fabric 上没有 Bukkit 的 YamlConfiguration，自带一份并嵌套进 jar。
-    implementation("org.yaml:snakeyaml:2.4")
-    include("org.yaml:snakeyaml:2.4")
+    implementation("org.yaml:snakeyaml:2.7")
+    include("org.yaml:snakeyaml:2.7")
 
     // gson 由 Minecraft 自带，编译期借用，不打进包
     compileOnly("com.google.code.gson:gson:2.15.0")
