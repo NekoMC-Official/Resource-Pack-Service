@@ -23,6 +23,7 @@ public final class PackReceipts {
         private volatile boolean awaiting = true;
         private volatile Request queued;
         private volatile int ambiguousTerminals;
+        private volatile boolean withdrawn;
 
         private Attempt(Object connection, PackTarget publication, String sha1) {
             this.connection = connection;
@@ -57,13 +58,23 @@ public final class PackReceipts {
 
     private void dispatch(UUID id, Attempt old, Request request) {
         if (!request.route.valid.getAsBoolean()) return;
-        if (old != null || request.next == null) request.route.pop.run();
         if (request.next == null) {
-            if (old != null) attempts.remove(id, old);
-        } else {
-            attempts.put(id, request.next);
-            request.push.run();
+            request.route.pop.run();
+            if (old != null && !old.withdrawn) attempts.remove(id, old);
+            return;
         }
+        if (old != null && old.withdrawn) {
+            if (request.route.reconnect != null) {
+                attempts.remove(id, old);
+                request.route.reconnect.run();
+                return;
+            }
+            request.next.ambiguousTerminals = old.ambiguousTerminals + 1;
+        } else if (old != null) {
+            request.route.pop.run();
+        }
+        attempts.put(id, request.next);
+        request.push.run();
     }
 
     private void timeout(UUID id, Attempt waiting) {
@@ -76,8 +87,13 @@ public final class PackReceipts {
             request.route.reconnect.run();
         } else {
             // 旧包尚未结束，同一 UUID 的终态可能乱序到达，不能按先后猜测归属。
-            if (request.next != null) {
-                request.next.ambiguousTerminals = Math.max(1, waiting.ambiguousTerminals) + 1;
+            int unresolved = Math.max(1, waiting.ambiguousTerminals);
+            if (request.next == null) {
+                // 撤包只移除客户端资源，已在途的回执仍属于这条连接。
+                waiting.withdrawn = true;
+                waiting.ambiguousTerminals = unresolved;
+            } else {
+                request.next.ambiguousTerminals = unresolved + 1;
             }
             dispatch(id, waiting, request);
         }
@@ -85,13 +101,18 @@ public final class PackReceipts {
 
     public Attempt receive(UUID id, Object connection, PackTarget publication, PackStatus status) {
         Attempt attempt = attempts.get(id);
-        if (attempt == null || attempt.connection != connection || !attempt.awaiting) return null;
+        if (attempt == null || attempt.connection != connection) return null;
+        if (!attempt.awaiting && !attempt.withdrawn) return null;
         Request queued = attempt.queued;
         boolean ambiguous = attempt.ambiguousTerminals > 0;
         if (ambiguous) {
             if (status == PackStatus.PENDING) return null;
             attempt.ambiguousTerminals--;
             if (attempt.ambiguousTerminals > 0) return null;
+            if (attempt.withdrawn) {
+                attempts.remove(id, attempt);
+                return null;
+            }
         }
         if (status != PackStatus.PENDING) {
             attempt.awaiting = false;
@@ -111,12 +132,12 @@ public final class PackReceipts {
     /** 延迟断开必须仍对应同一次推送，包括同摘要手动重推。 */
     public boolean current(UUID id, Object connection, PackTarget publication, Attempt attempt) {
         return attempt != null && attempts.get(id) == attempt && attempt.connection == connection
-                && attempt.publication == publication && attempt.queued == null;
+                && !attempt.withdrawn && attempt.publication == publication && attempt.queued == null;
     }
 
     public boolean sent(UUID id, Object connection, PackTarget publication) {
         Attempt attempt = attempts.get(id);
-        if (attempt == null || attempt.connection != connection) return false;
+        if (attempt == null || attempt.connection != connection || attempt.withdrawn) return false;
         Request queued = attempt.queued;
         Attempt target = queued == null ? attempt : queued.next;
         return target != null && target.publication == publication;

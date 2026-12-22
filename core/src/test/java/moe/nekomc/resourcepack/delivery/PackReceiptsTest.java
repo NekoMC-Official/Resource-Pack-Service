@@ -146,6 +146,72 @@ class PackReceiptsTest {
         }
     }
 
+    private void withdrawOnTimeout() {
+        send(a, false);
+        receipts.withdraw(player, connection, route(false));
+        timers.getLast().run();
+        assertEquals(List.of("A", "pop"), packets);
+        assertFalse(receipts.sent(player, connection, a));
+    }
+
+    @Test
+    void optionalPushAfterTimedOutWithdrawalInheritsOutstandingTerminals() {
+        for (var late : List.of(PackStatus.LOADED, PackStatus.DECLINED, PackStatus.FAILED)) {
+            receipts.quit(player);
+            packets.clear();
+            withdrawOnTimeout();
+            send(b, false);
+            assertEquals(List.of("A", "pop", "B"), packets);
+            assertNull(receipts.receive(player, connection, b, late));
+            assertNull(receipts.receive(player, connection, b, PackStatus.LOADED));
+            send(a, false);
+            assertEquals("A", receipts.receive(player, connection, a, PackStatus.LOADED).sha1());
+        }
+    }
+
+    @Test
+    void onlyValidRequiredPushAfterTimedOutWithdrawalRequestsReconnect() {
+        withdrawOnTimeout();
+        var stale = new PackReceipts.Route(() -> false, () -> fail(), task -> fail(), () -> fail());
+        receipts.send(player, connection, b, "B", stale, () -> fail());
+        assertNull(receipts.receive(player, connection, b, PackStatus.PENDING));
+        assertNull(receipts.receive(player, new Object(), b, PackStatus.DECLINED));
+        send(b, true);
+        assertEquals(List.of("A", "pop", "disconnect"), packets);
+        assertFalse(receipts.sent(player, connection, b));
+        assertNull(receipts.receive(player, connection, b, PackStatus.DECLINED));
+    }
+
+    @Test
+    void idleTerminalAfterTimedOutWithdrawalRestoresTracking() {
+        for (boolean required : List.of(false, true)) {
+            receipts.quit(player);
+            packets.clear();
+            withdrawOnTimeout();
+            assertNull(receipts.receive(player, connection, a, PackStatus.FAILED));
+            send(b, required);
+            assertEquals(List.of("A", "pop", "B"), packets);
+            assertEquals("B", receipts.receive(player, connection, b, PackStatus.LOADED).sha1());
+        }
+    }
+
+    @Test
+    void timedOutWithdrawalPreservesMultipleOutstandingTerminalsUntilQuit() {
+        send(a, false);
+        send(b, false);
+        timers.getLast().run();
+        receipts.withdraw(player, connection, route(false));
+        timers.getLast().run();
+        assertNull(receipts.receive(player, connection, b, PackStatus.LOADED));
+        send(a, false);
+        assertNull(receipts.receive(player, connection, a, PackStatus.FAILED));
+        receipts.withdraw(player, connection, route(false));
+        timers.getLast().run();
+        receipts.quit(player);
+        send(b, true);
+        assertEquals("B", receipts.receive(player, connection, b, PackStatus.LOADED).sha1());
+    }
+
     @Test
     void withdrawalSupersedesQueuedPushThenLeavesConnectionIdle() {
         receipts.withdraw(player, connection, route(true));
