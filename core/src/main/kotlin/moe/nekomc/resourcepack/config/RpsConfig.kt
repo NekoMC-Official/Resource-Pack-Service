@@ -3,6 +3,7 @@ package moe.nekomc.resourcepack.config
 import java.nio.file.Files
 import java.nio.file.Path
 import moe.nekomc.resourcepack.core.ZipSource
+import moe.nekomc.resourcepack.merge.MergeGuards
 import moe.nekomc.resourcepack.pack.PackChannel
 import moe.nekomc.resourcepack.platform.ConfigSource
 
@@ -17,6 +18,7 @@ class RpsConfig private constructor(
     private val announceRequiredFlag: Boolean,
     private val promptText: String,
     private val rejectText: String,
+    val guards: MergeGuards,
     private val policyName: String,
     private val jsonMergeEnabled: Boolean,
     private val protectModeName: String,
@@ -299,6 +301,7 @@ class RpsConfig private constructor(
                 announceRequiredFlag = announceRequiredValue,
                 promptText = config.getString("provider.prompt", "") ?: "",
                 rejectText = config.getString("provider.reject-message", DEFAULT_REJECT) ?: DEFAULT_REJECT,
+                guards = MergeGuards.load(config),
                 policyName = config.getString("merge.policy", "override") ?: "override",
                 jsonMergeEnabled = config.getBoolean("merge.json-merge", true),
                 protectModeName = protectMode,

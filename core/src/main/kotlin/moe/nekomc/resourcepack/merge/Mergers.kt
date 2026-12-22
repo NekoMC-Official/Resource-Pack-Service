@@ -35,7 +35,8 @@ object Mergers {
             config.policy(),
             config.jsonMerge(),
             config.mergeProtectMode(),
-            config.mergeProtectSalt()
+            config.mergeProtectSalt(),
+            config.guards
         )
     }
 

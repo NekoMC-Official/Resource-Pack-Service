@@ -35,6 +35,7 @@ pub fn interval(mcmeta: &Value, source_id: &str) -> Result<(i64, i64)> {
 fn parse_format(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) => number.as_i64(),
+        Value::Array(parts) if parts.len() == 2 && parts[1].is_u64() => parts[0].as_i64(),
         Value::String(text) => text.trim().parse().ok(),
         _ => None,
     }
@@ -59,4 +60,24 @@ fn parse_supported(value: &Value) -> Option<(i64, i64)> {
         }
         _ => None,
     }
+}
+
+pub fn check_target(meta: &Value, id: &str, target: i64) -> Result<()> {
+    let pack = &meta["pack"];
+    if pack.get("min_format").is_some() || pack.get("max_format").is_some() {
+        match (
+            parse_format(&pack["min_format"]),
+            parse_format(&pack["max_format"]),
+        ) {
+            (Some(low), Some(high)) if low > 0 && low <= high => {}
+            _ => return err(format!("{id} pack.mcmeta min_format/max_format 无效")),
+        }
+    }
+    let (low, high) = interval(meta, id)?;
+    if !(low..=high).contains(&target) {
+        return err(format!(
+            "{id} pack.mcmeta 格式 {low}..{high} 不覆盖目标 {target}"
+        ));
+    }
+    Ok(())
 }

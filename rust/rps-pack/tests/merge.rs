@@ -77,6 +77,9 @@ fn request(sources: Vec<Source>) -> Request {
         verify_sources: false,
         protect: false,
         protect_salt: String::new(),
+        target_format: None,
+        protect_paths: vec![],
+        protected_conflict: None,
         sources,
     }
 }
@@ -984,10 +987,7 @@ fn large_stored_entry_is_raw_copied_end_to_end() {
         let mut buffer = Vec::new();
         entry.read_to_end(&mut buffer).expect("读取大条目内容");
         assert_eq!(buffer.len() as u64, big);
-        assert!(
-            buffer.iter().all(|&byte| byte == 9),
-            "直拷内容与来源不一致"
-        );
+        assert!(buffer.iter().all(|&byte| byte == 9), "直拷内容与来源不一致");
     }
 
     // 开启来源校验再跑一遍：覆盖 verify_raw 的 stored 流式 CRC 分支。
@@ -1037,4 +1037,129 @@ fn large_directory_reaches_zip64_and_keeps_every_entry() {
     let last = format!("assets/bulk/f{:05}.bin", COUNT - 1);
     let expected = format!("v{}", COUNT - 1);
     assert_eq!(entry(&entries, &last), Some(expected.as_bytes()));
+}
+
+fn multilayer() -> (Request, serde_json::Value) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multilayer");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("MANIFEST.json")).unwrap()).unwrap();
+    let sources = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            let id = file["filename"].as_str().unwrap();
+            let path = dir.join(id);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(file["bytes"], bytes.len());
+            assert_eq!(file["sha1"], Sha1::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>());
+            source(id, &path, file["priority"].as_i64().unwrap())
+        })
+        .collect();
+    let mut req = request(sources);
+    req.target_format = Some(97);
+    req.protect_paths.push("assets/*/items/*.json".into());
+    req.protected_conflict = Some(rps_pack::model::ProtectedConflict::Error);
+    (req, manifest)
+}
+
+#[test]
+fn multilayer_resolves_obfuscated_and_overlay_references() {
+    let (mut req, manifest) = multilayer();
+    req.sources.truncate(3);
+    let dir = work("multilayer");
+    let out = dir.join("out.zip");
+    let report = merge(&req, &dir, &out).unwrap();
+    assert_eq!(report.conflict_summary.total, 0);
+    let files = read_zip(&out);
+    let json = |path: &str| {
+        serde_json::from_slice::<serde_json::Value>(entry(&files, path).unwrap()).unwrap()
+    };
+    let expected = &manifest["expected_merge"];
+    assert_eq!(files.iter().filter(|(p, _)| p == "pack.mcmeta").count(), 1);
+    for key in ["min_format", "max_format", "pack_format"] {
+        assert_eq!(json("pack.mcmeta")["pack"][key], manifest["pack"][key]);
+    }
+    let atlas = json(expected["atlas"]["path"].as_str().unwrap());
+    let resources: Vec<_> = atlas["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["resource"])
+        .collect();
+    let wanted = expected["atlas"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), wanted.len());
+    assert!(wanted.iter().all(|id| resources.contains(&id)));
+    assert!(entry(&files, expected["marker"].as_str().unwrap()).is_some());
+    let asset = |id: &serde_json::Value, kind: &str, ext: &str| {
+        let (ns, path) = id.as_str().unwrap().split_once(':').unwrap();
+        format!("assets/{ns}/{kind}/{path}.{ext}")
+    };
+    for id in expected["items"].as_array().unwrap() {
+        let item = json(&asset(id, "items", "json"));
+        let model = json(&asset(&item["model"]["model"], "models", "json"));
+        let texture = asset(&model["textures"]["0"], "textures", "png");
+        assert!(entry(&files, &texture).unwrap().starts_with(b"\x89PNG"));
+    }
+}
+
+#[test]
+fn multilayer_protected_conflict_reports_both_layers_and_path() {
+    let (mut req, manifest) = multilayer();
+    req.sources.pop();
+    let dir = work("protected");
+    let out = dir.join("out.zip");
+    let error = merge(&req, &dir, &out).unwrap_err().to_string();
+    assert!(error.contains(manifest["negative_cases"][0]["path"].as_str().unwrap()));
+    assert!(error.contains(&req.sources[1].id) && error.contains(&req.sources[3].id));
+    req.protected_conflict = Some(rps_pack::model::ProtectedConflict::Warn);
+    req.policy = Policy::First;
+    let report = merge(&req, &dir, &out).unwrap();
+    assert!(report.warnings.contains(&error));
+    assert_eq!(report.conflicts[0].winner, req.sources[1].id);
+}
+
+#[test]
+fn multilayer_rejects_legacy_format_and_invalid_output() {
+    let (mut req, _) = multilayer();
+    req.sources.remove(3);
+    let dir = work("legacy");
+    let out = dir.join("out.zip");
+    let error = merge(&req, &dir, &out).unwrap_err().to_string();
+    for text in ["layer-bad-mcmeta.zip", "pack.mcmeta", "15..15", "97"] {
+        assert!(error.contains(text));
+    }
+    req.sources.pop();
+    req.format = 15;
+    assert!(
+        merge(&req, &dir, &out)
+            .unwrap_err()
+            .to_string()
+            .contains("output pack.mcmeta")
+    );
+}
+
+#[test]
+fn protected_nested_models_and_supported_formats() {
+    let dir = work("models");
+    let path = "assets/demo/models/item/nested.json";
+    for id in ["a", "b"] {
+        write_source(
+            &dir.join(id),
+            75,
+            Some(serde_json::json!([75, 97])),
+            &[(path, id.as_bytes())],
+        );
+    }
+    let mut req = request(vec![
+        source("a", &dir.join("a"), 0),
+        source("b", &dir.join("b"), 1),
+    ]);
+    req.target_format = Some(97);
+    req.protect_paths = vec!["assets/*/models/*.json".into()];
+    req.protected_conflict = Some(rps_pack::model::ProtectedConflict::Error);
+    let error = merge(&req, &dir, &dir.join("out.zip"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(path));
 }

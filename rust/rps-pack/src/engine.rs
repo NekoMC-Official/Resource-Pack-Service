@@ -212,6 +212,12 @@ fn side_of(
 /// 合并所有来源并写出 zip，返回契约里的报告（不含 ok 之外的诊断）。
 pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Report> {
     let started = Instant::now();
+    if request.target_format.is_some_and(|t| t <= 0) {
+        return err("target_format 必须是正整数");
+    }
+    if request.protect_paths.iter().any(|p| p.trim().is_empty()) {
+        return err("protect_paths 不能包含空路径");
+    }
     if request.sources.is_empty() {
         return err("sources 为空：没有可合并的来源");
     }
@@ -243,6 +249,15 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
 
     let mut ranges: Vec<(String, i64, i64)> = Vec::new();
     for reader in &readers {
+        if let Some(target) = request.target_format {
+            let Some(meta) = &reader.mcmeta else {
+                return err(format!(
+                    "{} 缺少 pack.mcmeta，无法校验目标 {target}",
+                    reader.id
+                ));
+            };
+            mcmeta::check_target(meta, &reader.id, target)?;
+        }
         if let Some(meta) = &reader.mcmeta {
             let (low, high) = mcmeta::interval(meta, &reader.id)?;
             ranges.push((reader.id.clone(), low, high));
@@ -298,15 +313,23 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
         serde_json::json!(request.description),
     );
     let built = serde_json::json!({ "pack": pack });
+    if let Some(target) = request.target_format {
+        mcmeta::check_target(&built, "output", target)?;
+        if !(format_min..=format_max).contains(&format) {
+            return err(format!(
+                "output pack.mcmeta pack_format {format} 超出 {format_min}..{format_max}"
+            ));
+        }
+    }
     let built_bytes = serde_json::to_vec(&built)
         .map_err(|error| MergeError::new(format!("pack.mcmeta 序列化失败: {error}")))?;
 
     let mut entries: BTreeMap<String, Winner> = BTreeMap::new();
     let mut conflicts: BTreeMap<String, ConflictState> = BTreeMap::new();
     let mut warnings: Vec<String> = Vec::new();
-        if request.protect && request.protect_salt.trim().is_empty() {
-            warnings.push("protect=true 但 protect_salt 为空，已按明文写出".to_string());
-        }
+    if request.protect && request.protect_salt.trim().is_empty() {
+        warnings.push("protect=true 但 protect_salt 为空，已按明文写出".to_string());
+    }
     let mut deduped = 0usize;
 
     for rank in 0..readers.len() {
@@ -390,6 +413,7 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
         .map(|(path, state)| into_conflict(path, state))
         .collect();
     Ok(Report {
+        guards_checked: true,
         ok: true,
         sha1: sha1_hex,
         bytes,
@@ -585,6 +609,23 @@ fn insert(
         }
     }
 
+    if request
+        .protect_paths
+        .iter()
+        .any(|pattern| matches_path(pattern, &name))
+    {
+        let message = format!(
+            "受保护路径冲突：{name} 来自 {} 与 {}",
+            previous.source, source.id
+        );
+        if matches!(
+            request.protected_conflict,
+            Some(crate::model::ProtectedConflict::Error)
+        ) {
+            return err(message);
+        }
+        warnings.push(message);
+    }
     match request.policy {
         Policy::Strict => err(format!(
             "路径冲突（strict）：{name} 内容不同，来自 {} 与 {}",
@@ -737,9 +778,8 @@ fn write_zip(
         }
     }
     let stats = writer.finish()?;
-    std::fs::rename(&temp.path, output).map_err(|error| {
-        MergeError::new(format!("替换输出失败 {}: {error}", output.display()))
-    })?;
+    std::fs::rename(&temp.path, output)
+        .map_err(|error| MergeError::new(format!("替换输出失败 {}: {error}", output.display())))?;
     temp.keep = true;
     Ok(stats)
 }
@@ -817,4 +857,23 @@ fn verify_raw(
         )));
     }
     Ok(())
+}
+
+// 星号可跨目录匹配，嵌套模型也受保护。按字面片段依次查找，避免递归回溯。
+fn matches_path(pattern: &str, path: &str) -> bool {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return path == pattern;
+    };
+    let Some(mut tail) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut parts = rest.split('*');
+    let suffix = parts.next_back().unwrap();
+    for part in parts {
+        let Some((_, after)) = tail.split_once(part) else {
+            return false;
+        };
+        tail = after;
+    }
+    tail.ends_with(suffix)
 }

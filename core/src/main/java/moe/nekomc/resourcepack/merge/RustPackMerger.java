@@ -35,6 +35,7 @@ public final class RustPackMerger implements Merger {
     private final boolean jsonMerge;
     private final String protectMode;
     private final String protectSalt;
+    private final MergeGuards guards;
 
     public RustPackMerger(
             Path binary,
@@ -44,6 +45,12 @@ public final class RustPackMerger implements Merger {
             boolean jsonMerge,
             String protectMode,
             String protectSalt) {
+        this(binary, workDir, timeoutMs, policy, jsonMerge, protectMode, protectSalt, MergeGuards.NONE);
+    }
+
+    public RustPackMerger(Path binary, Path workDir, int timeoutMs, String policy, boolean jsonMerge,
+                          String protectMode, String protectSalt, MergeGuards guards) {
+        this.guards = guards;
         this.binary = binary;
         this.workDir = workDir;
         this.timeoutMs = timeoutMs;
@@ -173,6 +180,11 @@ public final class RustPackMerger implements Merger {
         request.addProperty("description", description == null ? "" : description);
         request.addProperty("policy", policy == null ? "override" : policy);
         request.addProperty("json_merge", jsonMerge);
+        JsonArray paths = new JsonArray();
+        guards.paths().forEach(paths::add);
+        request.add("protect_paths", paths);
+        request.addProperty("protected_conflict", guards.conflict());
+        if (guards.target() != null) request.addProperty("target_format", guards.target());
         boolean protect = "light".equalsIgnoreCase(protectMode);
         request.addProperty("protect", protect);
         if (protect) {
@@ -208,6 +220,10 @@ public final class RustPackMerger implements Merger {
         if (!json.has("ok") || !json.get("ok").getAsBoolean()) {
             throw new MergeUnavailableException("rps-pack 合并失败："
                     + (json.has("error") ? json.get("error").getAsString() : "未给出原因"));
+        }
+        if ((!guards.paths().isEmpty() || guards.target() != null)
+                && (!json.has("guards_checked") || !json.get("guards_checked").getAsBoolean())) {
+            throw new MergeUnavailableException("rps-pack 未确认合包校验，请更新可执行文件");
         }
         List<MergeResult.Layer> layers = new ArrayList<>();
         if (json.has("sources")) {

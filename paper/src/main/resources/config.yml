@@ -24,6 +24,11 @@ merge:
     binary: "bin/rps-pack"
     timeout-ms: 60000
   json-merge: true
+  # 星号可以跨目录匹配，如 ["assets/*/items/*.json", "assets/*/models/*.json"]
+  protect-paths: []
+  protected-conflict: warn
+  # 可选，要求每个来源与合成包的格式区间都覆盖指定主版本
+  # target-format: 97
   # 结构混淆：light 让常规解压工具打不开，客户端照常读取；off 关闭。
   protect:
     mode: off
