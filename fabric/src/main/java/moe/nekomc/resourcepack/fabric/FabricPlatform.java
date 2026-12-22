@@ -57,8 +57,8 @@ public final class FabricPlatform implements PackHost, CommandHost {
     private volatile MinecraftServer server;
     private volatile RpsConfig config;
     private volatile EngineConfig engineConfig;
-    private volatile StateStore stateStore;
-    private volatile SourceRegistry registry = new SourceRegistry();
+    private final StateStore stateStore;
+    private final SourceRegistry registry = new SourceRegistry();
     private volatile PackPublisher publisher;
     private volatile FabricPackDelivery delivery;
     private volatile PackHttpServer http;
@@ -195,16 +195,6 @@ public final class FabricPlatform implements PackHost, CommandHost {
         // 先把新配置全部读完再落字段：任何一步抛错都不会污染正在生效的旧配置。
         RpsConfig nextConfig = RpsConfig.load(holder.source(), serverRoot, dataFolder.resolve("community"));
         EngineConfig nextEngine = EngineConfig.load(holder.source(), dataFolder);
-        StateStore nextState = new StateStore(dataFolder.resolve("state.json"));
-        SourceRegistry nextRegistry = new SourceRegistry();
-        for (ZipSource source : nextConfig.sources()) {
-            nextRegistry.put(source);
-        }
-        this.config = nextConfig;
-        this.engineConfig = nextEngine;
-        this.stateStore = nextState;
-        this.registry = nextRegistry;
-
         PackPublisher previous = this.publisher;
         this.publisher = null;
         if (previous != null) {
@@ -213,6 +203,9 @@ public final class FabricPlatform implements PackHost, CommandHost {
         stopDelivery();
         stopRemote();
 
+        this.config = nextConfig;
+        this.engineConfig = nextEngine;
+        registry.replaceConfig(nextConfig.sources());
         PackPublisher fresh = new PackPublisher(this);
         this.publisher = fresh;
         // 配置已生效，后面的每一步都不该把整次 reload 判成失败：单个通道起不来只降级，
@@ -295,7 +288,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
                     snapshot.deliveryHttpPort(),
                     snapshot.deliveryHttpPath(),
                     snapshot.deliveryHttpMaxConcurrent(),
-                    snapshot.deliveryHttpEgressKbps() * 1024L);
+                    snapshot.deliveryHttpEgressKbps() * 1024L, snapshot.serveBeforeReady());
                 next.start();
             } catch (Exception error) {
                 // 端口越界抛的是 IllegalArgumentException，不只 IOException。

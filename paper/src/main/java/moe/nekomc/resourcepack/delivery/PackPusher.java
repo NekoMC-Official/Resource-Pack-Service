@@ -9,7 +9,7 @@ import moe.nekomc.resourcepack.ResourcePackServicePlugin;
 import moe.nekomc.resourcepack.api.PackStatus;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
 import moe.nekomc.resourcepack.api.PackStatusEvent;
-import moe.nekomc.resourcepack.pack.PackSnapshot;
+import moe.nekomc.resourcepack.pack.PackChannel;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
@@ -47,8 +47,8 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
     private volatile WatermarkService watermark;
     private final ConcurrentHashMap<UUID, String> pushedSha1 = new ConcurrentHashMap<>();
 
-    private volatile String lastUrl = "";
-    private volatile String lastSha1 = "";
+    private static final UUID PACK_ID = PackChannel.DEFAULT.uuid();
+    private volatile PackTarget published = new PackTarget("", "");
 
     public PackPusher(
             ResourcePackServicePlugin plugin,
@@ -126,11 +126,23 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
 
     /** 发布器构建成功后回调：记住最新地址与摘要，并同步 HTTP 出口的 ETag。 */
     public void publish(String url, String sha1) {
-        this.lastUrl = url == null ? "" : url;
-        this.lastSha1 = sha1 == null ? "" : sha1;
-        PackHttpServer current = server;
-        if (current != null) {
-            current.publish(this.lastUrl, this.lastSha1);
+        if (server != null) server.publish(url, sha1);
+        published = new PackTarget(url, sha1);
+    }
+
+    @Override
+    public void remove(UUID packUuid) {
+        pushedSha1.clear();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            statuses.remove(player.getUniqueId());
+            player.getScheduler().execute(plugin, () -> {
+                if (player.isOnline() && plugin.delivery() == this && (published.sha1().isEmpty()
+                        || !pushedSha1.containsKey(player.getUniqueId()))) {
+                    pushedSha1.remove(player.getUniqueId());
+                    statuses.remove(player.getUniqueId());
+                    player.removeResourcePack(packUuid);
+                }
+            }, null, 1L);
         }
     }
 
@@ -146,7 +158,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         return push(player, "", force);
     }
 
-        public void setWatermark(WatermarkService service) {
+    public void setWatermark(WatermarkService service) {
         this.watermark = service;
     }
 
@@ -158,15 +170,14 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
     @Override
     public PackTarget resolve(UUID player, String sha1) {
         WatermarkService service = watermark;
-        String target = sha1 == null ? "" : sha1.trim();
-        if (service == null || !service.enabled() || target.isEmpty() || server == null) {
-            return PackDelivery.super.resolve(player, target);
-        }
+        PackTarget current = published;
+        if (!current.sha1().equals(sha1)) return new PackTarget("", "");
+        if (service == null || !service.enabled() || server == null) return current;
         Player online = Bukkit.getPlayer(player);
         String name = online == null ? "" : online.getName();
         WatermarkService.Variant variant = service.variantFor(player, name);
         if (variant == null) {
-            return PackDelivery.super.resolve(player, target);
+            return current;
         }
         return new PackTarget(server.variantUrl(variant.sha1()), variant.sha1());
     }
@@ -182,8 +193,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         return send(player, target.url(), target.sha1() == null ? "" : target.sha1(), force);
     }
 
-
-/** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
+    /** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
     @Override
     public int push(UUID player, String sha1Override, boolean force) {
         if (player == null) {
@@ -193,17 +203,8 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         if (online == null || !online.isOnline()) {
             return 0;
         }
-        String sha1 = sha1Override == null || sha1Override.isBlank() ? lastSha1 : sha1Override;
-        if (sha1 == null || sha1.isBlank()) {
-            var publisher = plugin.publisher();
-            PackSnapshot snapshot = publisher == null ? null : publisher.snapshot();
-            if (snapshot != null) {
-                sha1 = snapshot.sha1();
-            }
-        }
-        if (sha1 == null || sha1.isBlank()) {
-            return 0;
-        }
+        String sha1 = sha1Override == null || sha1Override.isBlank() ? published.sha1() : sha1Override;
+        if (sha1.isBlank()) return 0;
         PackTarget target = resolve(player, sha1);
         if (target == null || target.url() == null || target.url().isBlank()) {
             return 0;
@@ -212,6 +213,9 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
     }
 
     private int send(UUID player, String target, String targetSha1, boolean force) {
+        PackTarget current = published;
+        if (current.sha1().isBlank() || (!current.sha1().equals(targetSha1)
+                && (watermark == null || watermark.find(targetSha1) == null))) return 0;
         Player online = Bukkit.getPlayer(player);
         if (online == null || !online.isOnline()) {
             return 0;
@@ -225,16 +229,12 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         boolean needed = announceRequired;
         String hint = prompt;
         online.getScheduler().execute(plugin, () -> {
-            if (online.isOnline()) {
+            if (online.isOnline() && current == published && plugin.delivery() == this) {
                 WatermarkService service = watermark;
                 if (service != null) {
                     service.record(player, online.getName(), targetSha1);
                 }
-                if (hash.length == 0) {
-                    online.setResourcePack(target, hint, needed);
-                } else {
-                    online.setResourcePack(target, hash, hint, needed);
-                }
+                online.setResourcePack(PACK_ID, target, hash, hint, needed);
                 pushedSha1.put(player, targetSha1);
                 statuses.record(player, online.getName(), PackStatus.PENDING, targetSha1);
                 fire(online, PackStatus.PENDING, targetSha1);
@@ -276,7 +276,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
                     var publisher = plugin.publisher();
                     var controller = publisher == null ? null : publisher.fanout();
                     if (controller != null) {
-                        controller.enqueue(java.util.List.of(player.getUniqueId()), lastSha1, true);
+                        controller.enqueue(java.util.List.of(player.getUniqueId()), published.sha1(), true);
                     } else {
                         push(player.getUniqueId(), false);
                     }
@@ -301,10 +301,9 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
     public void onStatus(PlayerResourcePackStatusEvent event) {
         Player player = event.getPlayer();
         PlayerResourcePackStatusEvent.Status status = event.getStatus();
-        String reported = event.getHash();
-        String sha1 = reported == null || reported.isBlank()
-                ? pushedSha1.getOrDefault(player.getUniqueId(), lastSha1)
-                : reported;
+        if (!PACK_ID.equals(event.getID())) return;
+        String sha1 = pushedSha1.get(player.getUniqueId());
+        if (sha1 == null) return;
         PackStatus mapped = switch (status) {
             case SUCCESSFULLY_LOADED -> PackStatus.LOADED;
             case DECLINED -> PackStatus.DECLINED;
@@ -334,7 +333,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
                 if (required) {
                     plugin.getLogger().warning(LOG_PREFIX + "玩家 " + player.getName() + " 拒绝了必装资源包，已排程断开");
                     player.getScheduler().execute(plugin, () -> {
-                        if (player.isOnline()) {
+                        if (player.isOnline() && sha1.equals(pushedSha1.get(player.getUniqueId()))) {
                             player.kick(MiniMessage.miniMessage().deserialize(rejectMessage));
                         }
                     }, null, 1L);
@@ -362,7 +361,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
     }
 
     private String describeUrl() {
-        String url = lastUrl;
+        String url = published.url();
         return url.isBlank() ? "（还没有可用地址）" : url;
     }
 
@@ -374,8 +373,7 @@ public final class PackPusher implements Listener, AutoCloseable, PackDelivery {
         if (current != null) {
             current.close();
         }
-        lastUrl = "";
-        lastSha1 = "";
+        published = new PackTarget("", "");
         pushedSha1.clear();
     }
 }

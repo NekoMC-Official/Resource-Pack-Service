@@ -140,11 +140,11 @@ delivery:
     public-url: ""
 ~~~
 
-- 单机或同网段：保持 `public-url` 为空，服务会按监听地址拼出 `http://<ip>:25580/pack/merged.zip`。
+- 单机或同网段：保持 `public-url` 为空，服务会按监听地址拼出 `http://<ip>:25580/packs/default/<sha1>.zip`。
 - 公网 / NAT / 反向代理：填**完整可访问地址**，例如
-  `public-url: "https://mc.example.com/pack/merged.zip"`。填了就以它为准，不再看 bind。
+  `public-url: "https://mc.example.com/pack/merged.zip"`。反向代理需转发 `/packs/`。服务会把末尾的兼容路径换成摘要路径，保留代理前缀和查询串。
 - 只用 CDN 或对象存储：把 `http.enabled` 设为 `false`，只填 `public-url`；推送仍然可用，
-  但文件需要你自己同步到那个地址。
+  需自行将 `output.dir` 下的 `packs/default/<sha1>.zip` 同步到对应地址，并管理旧文件和缓存失效。
 
 ## 快速开始
 
@@ -202,7 +202,8 @@ community:
 | `merge.pack-format` | `auto` | `auto` 取所有子包都能接受的交集；也可写具体格式号 |
 | `merge.max-bytes` | `104857600` | 合成包大小上限，超过则本次构建失败并保留上一版 |
 | `merge.description` | `NekoMC 统一资源包` | 写进 `pack.mcmeta` 的 description |
-| `output.dir` | `merged` | 相对插件数据目录，存放 `merged.zip` 与条目清单 |
+| `output.dir` | `merged` | 相对服务端根目录，存放摘要文件、兼容文件 `merged.zip` 与条目清单 |
+| `startup.serve-before-ready` | `false` | 首次发布前内置 HTTP 返回 503。开启后允许通过兼容路径读取上次的文件 |
 
 ### community
 
@@ -247,11 +248,11 @@ community:
 | `push.mode` | `notify` | 内容变化后：`none` 只落盘 / `notify` 提示玩家 / `force` 强制重推 |
 | `push.notify-message` | 见默认配置 | MiniMessage，默认带 `/rps push` 可点击提示 |
 
-`push.mode` 只影响**内容真的变化**的那一次构建。相同内容重复构建会跳过重推，避免玩家白白重下整包。
+`push.mode` 只在要求公告且内容变化时生效。相同内容重复构建会跳过重推，避免玩家白白重下整包。
 
 `delivery.fanout.*` 作用于进服推送、内容变化后的批量推送，以及 `/rps push` 的全体路径（含控制台无参形式）：
 普通推送会跳过已加载同一 SHA-1 的玩家，退服立即释放窗口，在途超过 120 秒记为失败；
-`push.mode: force` 与手动全体推送传空 SHA-1，不跳过已加载玩家。`/rps push <玩家>` 单人推送仍直接发包。
+`push.mode: force` 与手动全体推送保留目标 SHA-1，不跳过已加载玩家。`/rps push <玩家>` 单人推送仍直接发包。
 
 开启 `delivery.watermark.mode: comment` 后，所有推送路径都先解析出该玩家的变体地址再下发，基础路径返回 404；关闭时走原来的单包地址，字节与开销都不变。
 
@@ -264,7 +265,7 @@ community:
 | --- | --- | --- |
 | `none` | 只落盘，不通知也不重推 | 玩家下次进服仍会推送，`needed` 由 `required` 决定 |
 | `notify` | 给在线玩家发 `push.notify-message`，玩家自己点提示重载 | 同上 |
-| `force` | 内容变化后排队重推所有在线玩家（已加载同一 SHA-1 的仍跳过） | 只表示「立即重推」；不会把包标成必需，必需性由服务端在收到 `DECLINED` 后按 `provider.required` 执行 |
+| `force` | 内容变化后排队重推所有在线玩家 | 只表示「立即重推」；不会把包标成必需，必需性由服务端在收到 `DECLINED` 后按 `provider.required` 执行 |
 
 `required: false` 时，玩家拒绝后只是记录 `DECLINED`，**下次进服仍会再推一次**（服务端不保存
 「永不再推」的标记）；`required: true` 时拒绝会在玩家实体调度器上按 `provider.reject-message` 断开，
@@ -336,7 +337,11 @@ service.register(source);
 - `register` 会立即触发一次异步重建；来源文件还没生成时构建会失败并保留上一版，
   等文件就绪后再调一次 `service.rebuild(false)` 即可。
 - `unregister(id)` 后同样会重建。插件 `onDisable` 里记得注销。
-- 版本号由插件统一递增，来源不要自己拼 `?v=`。
+- 动态来源覆盖同 ID 的配置来源，注销后恢复配置来源。非空白 `sha1()` 必须与实际文件匹配，大小写不限。
+- `batch(upserts, removals)` 一次更新多个来源并触发一次静默重建。重复 ID、同时增删同一 ID 或缺少路径会整批拒绝。未登记的 ID 不会删除配置来源。
+- `batchAndRebuildAsync(upserts, removals, forcePush)` 返回覆盖本批更新的发布结果。登记成功后若合并失败，保留登记以供修正后重建。
+- `register`、`unregister`、`invalidate` 和 `rebuild(false)` 静默重建。`rebuild(true)` 或 `forcePush=true` 按 `push.mode` 处理内容变化。同轮请求只要有一个要求公告就会启用公告。
+- 最后一个有效来源移除后，服务切入空态并向在线玩家撤回该通道的包，即使关闭公告也会撤回。
 - 只合并本地 zip；远程 URL 请先下载到本地再注册。
 - 你的 zip 可以不带 `pack.mcmeta`：没有就视为不限制 `pack_format`，条目照常合入。
   带了则参与格式交集计算。命名空间放 `assets/<你的命名空间>/`，避免与他人撞车。
@@ -355,14 +360,16 @@ ResourcePackService service = getServer().getServicesManager()
 
 // 发起重建并等待结果；同一时刻只跑一次，重复请求会合并到下一轮。
 BuildResult built = service.rebuildAsync(true).join();
-if (built.ok()) {
+if (built.ok() && built.empty()) {
+    getLogger().info("当前无可下发的资源包");
+} else if (built.ok()) {
     getLogger().info("包已更新: " + built.sha1() + " v" + built.version()
             + " (" + built.entryCount() + " 项, " + built.bytes() + " 字节)");
 } else {
     getLogger().warning("构建失败: " + built.error());
 }
 
-// 当前快照：sha1 与客户端实际下载的 merged.zip 逐字节一致，url 可直接 GET。
+// 非空快照的地址指向当前基础包，开启水印时客户端使用单独的变体地址。
 BuildResult current = service.snapshot();
 String lastError = service.lastError();     // 成功时为 null
 
@@ -387,8 +394,10 @@ public final class PackListener implements Listener {
 }
 ~~~
 
-`BuildResult` 的 `error` 为 `null` 表示成功；失败时保留上一次成功构建的
-`sha1` / `version` / `url` / `entryCount` / `bytes`，只替换 `error`。
+以 `BuildResult.ok()` 判断发布是否成功。异步构建在内置 HTTP 切换后完成，合并失败时保留上一次发布的快照并填写 `error`。撤回时即使状态写盘失败也会封闭内置下载，调用方应在排除故障后重试。
+`revision()` 每次发布递增，缓存命中时保持不变。`version()` 只在内容变化时递增。
+`channel()` 当前为 `default`，`packUuid()` 由通道名确定，`includedSources()` 是来源 ID 到实际 SHA-1 的只读映射。
+`empty()` 表示已发布空态，地址和摘要为空串、条目数和字节数为零，来源映射为空。
 `PackStatusEvent` 不参与取消，描述的是客户端已经返回的回执。
 
 下游插件需要编译期依赖时，直接用插件 jar 即可：`moe.nekomc.resourcepack.api` 下的接口、
@@ -433,17 +442,17 @@ Minecraft 原版协议没有资源包增量下载：客户端只会对整包发�
 
 ## 内置下发
 
-- `PackHttpServer` 服务基础路径或按玩家变体路径，支持 `ETag` 与 `304 Not Modified`；
-  其它路径 404，非 GET/HEAD 405。开启水印后基础路径也返回 404，只发变体。下载占槽受 `delivery.http.max-concurrent` 约束，
+- `PackHttpServer` 提供当前摘要路径、兼容路径或按玩家变体路径，支持 `ETag` 与 `304 Not Modified`；
+  摘要地址可缓存一年。切版后旧摘要地址、空态下所有下载地址均在源站返回 404，已下载或已缓存的副本无法远程收回。非 GET/HEAD 返回 405。开启水印后基础路径也返回 404，只发变体。下载占槽受 `delivery.http.max-concurrent` 约束，
   线程池窗口与有界队列分离，超载直接拒绝连接而不是无限排队。
 - `PackPusher` 监听 `PlayerJoinEvent`，按 `delivery.join-delay-ticks` 在该玩家的
-  Folia 实体调度器上调用 `setResourcePack`；sha1 为空时走 3 参重载，避免空哈希。
+  Folia 实体调度器上使用与 Fabric 一致的稳定通道 UUID 推送资源包。
 - 监听 `PlayerResourcePackStatusEvent`：成功、拒绝、下载失败、无效地址分别记录；
   `provider.required: true` 时拒绝会在玩家调度器上断开，避免在主线程碰实体。
 - 内容变化后按 `push.mode` 处理在线玩家：
   - `none`：只更新文件与状态；
   - `notify`：发一条可点击的提示，玩家自己执行 `/rps push`；
-  - `force`：排队对所有在线玩家重推（已加载同一 SHA-1 的跳过）。
+  - `force`：排队对所有在线玩家重推。
 
 本插件不监听其它插件的推送，也不与它们协商。若同目录还有插件直接
 `Player#setResourcePack`，后发者会覆盖前一个包——这是客户端行为，服务端无法仲裁。

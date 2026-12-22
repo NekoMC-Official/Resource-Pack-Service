@@ -66,10 +66,10 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     private volatile RpsConfig config;
     private EngineConfig engineConfig;
-    private SourceRegistry registry;
+    private final SourceRegistry registry = new SourceRegistry();
     private StateStore stateStore;
     private volatile PackPublisher publisher;
-    private PackPusher delivery;
+    private volatile PackPusher delivery;
     private SourceWatcher watcher;
     private RegisteredSources registeredSources;
     private CommunityBindingListener communityListener;
@@ -178,30 +178,20 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
         reloadConfig();
         Path serverRoot = getServer().getWorldContainer().toPath().toAbsolutePath().normalize();
         Path dataFolder = getDataFolder().toPath();
-        config = RpsConfig.load(new BukkitConfigSource(getConfig()), serverRoot, null);
-        engineConfig = EngineConfig.load(new BukkitConfigSource(getConfig()), dataFolder);
-        stateStore = new StateStore(dataFolder.resolve("state.json"));
-
-        SourceRegistry fresh = new SourceRegistry();
-        for (ZipSource source : config.sources()) {
-            fresh.put(source);
-        }
-        registry = fresh;
-        if (registeredSources != null) {
-            int restored = registeredSources.reapply(fresh);
-            if (restored > 0) {
-                getLogger().info("重载后重投 " + restored + " 个已注册来源");
-            }
-        }
-
+        RpsConfig next = RpsConfig.load(new BukkitConfigSource(getConfig()), serverRoot, null);
+        EngineConfig engine = EngineConfig.load(new BukkitConfigSource(getConfig()), dataFolder);
+        if (stateStore == null) stateStore = new StateStore(dataFolder.resolve("state.json"));
         stopWatcher();
         PackPublisher previous = publisher;
         if (previous != null) {
             previous.supersede();
         }
         stopDelivery();
-        publisher = new PackPublisher(this);
+        config = next;
+        engineConfig = engine;
+        registry.replaceConfig(config.sources());
         startDelivery();
+        publisher = new PackPublisher(this);
         // 先把社区来源灌进新发布器再做第一次构建，避免旧来源先构建出一版。
         try {
             refreshCommunity(false);
@@ -222,7 +212,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
                     config.deliveryHttpPort(),
                     config.deliveryHttpPath(),
                     config.deliveryHttpMaxConcurrent(),
-                    config.deliveryHttpEgressKbps() * 1024L);
+                    config.deliveryHttpEgressKbps() * 1024L, config.serveBeforeReady());
             try {
                 candidate.start();
                 server = candidate;

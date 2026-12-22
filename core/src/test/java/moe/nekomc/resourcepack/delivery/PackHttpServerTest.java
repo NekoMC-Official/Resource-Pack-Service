@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import moe.nekomc.resourcepack.pack.PackChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -123,6 +124,7 @@ class PackHttpServerTest {
         Path zip = tempDir.resolve("limited.zip");
         Files.write(zip, BODY);
         PackHttpServer limited = new PackHttpServer(zip, "127.0.0.1", 0, "/pack/merged.zip", 4, 4096L * 1024);
+        limited.publish(url, sha1Hex(BODY));
         limited.start();
         try {
             HttpResponse<byte[]> response = client.send(HttpRequest.newBuilder(
@@ -142,6 +144,7 @@ class PackHttpServerTest {
         new java.util.Random(11).nextBytes(payload);
         Files.write(zip, payload);
         PackHttpServer limited = new PackHttpServer(zip, "127.0.0.1", 0, "/pack/merged.zip", 2, 128L * 1024);
+        limited.publish(url, sha1Hex(payload));
         limited.start();
         try {
             long started = System.nanoTime();
@@ -190,6 +193,7 @@ class PackHttpServerTest {
         new java.util.Random(7).nextBytes(payload);
         Files.write(big, payload);
         PackHttpServer limited = new PackHttpServer(big, "127.0.0.1", 0, "/pack/merged.zip", 1, 0L);
+        limited.publish(url, sha1Hex(payload));
         limited.start();
         try {
         try (Socket first = new Socket()) {
@@ -224,6 +228,61 @@ class PackHttpServerTest {
         assertEquals(200, recovered == null ? 0 : recovered.statusCode(), "断开后槽位应释放");
         } finally {
             limited.close();
+        }
+    }
+
+    @Test
+    void openDownloadKeepsItsOwnBodyWhileOldRequestsAreRetired() throws Exception {
+        var channel = PackChannel.DEFAULT;
+        byte[] old = new byte[256 * 1024];
+        new java.util.Random(5).nextBytes(old);
+        String first = sha1Hex(old);
+        String second = sha1Hex(BODY);
+        Path file = channel.file(tempDir, first);
+        Files.createDirectories(file.getParent());
+        Files.write(file, old);
+        Files.write(channel.file(tempDir, second), BODY);
+        try (var paced = new PackHttpServer(tempDir.resolve("merged.zip"), "localhost", 0,
+                "/pack/merged.zip", 4, 512 * 1024)) {
+            paced.start();
+            String base = "http://localhost:" + paced.port();
+            String one = base + channel.path(first);
+            String two = base + channel.path(second);
+            paced.publish(one, first);
+            var open = client.send(HttpRequest.newBuilder(URI.create(one)).build(),
+                    HttpResponse.BodyHandlers.ofInputStream());
+            assertEquals(200, open.statusCode());
+            assertEquals("\"" + first + "\"", open.headers().firstValue("ETag").orElseThrow());
+            assertEquals(old.length, open.headers().firstValueAsLong("Content-Length").orElseThrow());
+            try (var stream = open.body()) {
+                paced.publish(two, second);
+                Files.delete(file);
+                var retired = client.send(HttpRequest.newBuilder(URI.create(one)).build(),
+                        HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(404, retired.statusCode());
+                assertEquals("no-store", retired.headers().firstValue("Cache-Control").orElseThrow());
+                var latest = client.send(HttpRequest.newBuilder(URI.create(two)).build(),
+                        HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(200, latest.statusCode());
+                assertEquals("\"" + second + "\"", latest.headers().firstValue("ETag").orElseThrow());
+                assertArrayEquals(BODY, latest.body());
+                assertArrayEquals(old, stream.readAllBytes());
+            }
+        }
+    }
+
+    @Test
+    void earlyServingRequiresExplicitOptIn() throws Exception {
+        try (var early = new PackHttpServer(tempDir.resolve("merged.zip"), "localhost", 0,
+                "/pack/merged.zip", 1, 0, true)) {
+            early.start();
+            URI route = URI.create("http://localhost:" + early.port() + early.urlPath());
+            var response = client.send(HttpRequest.newBuilder(route).build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, response.statusCode());
+            assertArrayEquals(BODY, response.body());
+            early.publish("", "");
+            assertEquals(404, client.send(HttpRequest.newBuilder(route).build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode());
         }
     }
 }

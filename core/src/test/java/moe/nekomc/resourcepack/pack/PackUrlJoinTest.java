@@ -26,4 +26,16 @@ class PackUrlJoinTest {
     void generationIsAtLeastOne() {
         assertEquals("http://host/a.zip?v=1", PackPublisher.withVersion("http://host/a.zip", 0));
     }
+
+    @Test
+    void keepsProxyPrefixAndRawQueryForDigestRoutes() {
+        var channel = PackChannel.DEFAULT;
+        assertEquals("https://example.org/proxy/packs/default/abc.zip?t=a%2Fb&n=2",
+                channel.url("https://example.org/proxy/pack/merged.zip?t=a%2Fb&n=2", "/pack/merged.zip", "abc"));
+        assertEquals("https://example.org/packs/default/abc.zip",
+                channel.url("https://example.org", "/pack/merged.zip", "abc"));
+        assertEquals("https://example.org/proxy/packs/default/abc.zip",
+                channel.url("https://example.org/proxy/", "/custom", "abc"));
+        assertEquals("", channel.url("", "/custom", "abc"));
+    }
 }

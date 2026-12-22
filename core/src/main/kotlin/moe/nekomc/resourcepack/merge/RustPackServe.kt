@@ -64,8 +64,9 @@ object RustPackServe {
         }
     }
 
-    private fun close(key: Path) {
-        sessions.remove(key)?.close()
+    @JvmStatic
+    fun close(binary: Path) {
+        sessions.remove(binary.toAbsolutePath().normalize())?.close()
     }
 
     private fun closeAll() {

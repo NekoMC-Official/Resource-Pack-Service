@@ -35,6 +35,10 @@ merge:
 output:
   dir: "merged"
 
+startup:
+  # 设为 true 时允许首次合成前通过兼容路径下载磁盘上的旧包
+  serve-before-ready: false
+
 # 本插件自己的下发通道，不依赖其它插件
 delivery:
   # 玩家进服后延迟多少 tick 推送，1 表示下一 tick
@@ -61,7 +65,7 @@ delivery:
     max-concurrent: 64
     # 出口全局限速（KB/s，0-10000000，0 表示不限）；多人同时下载时按带宽封顶
     egress-kbps: 0
-    # 公网地址；填了就以它为准，适合放在反向代理后面
+    # 公网地址，可填目录或兼容路径，反向代理还需转发 /packs/ 下的摘要地址
     public-url: ""
     # 每玩家水印变体路径：仅在 delivery.watermark.mode=comment 时生效
     variant-path: /pack/v/

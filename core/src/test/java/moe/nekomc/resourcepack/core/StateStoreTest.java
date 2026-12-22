@@ -54,4 +54,18 @@ class StateStoreTest {
         assertEquals(0, store.generation());
         assertEquals("", store.lastSha1());
     }
+
+    @Test
+    void revisionIsDurableEvenWhenTheContentIsUnchanged() throws IOException {
+        Path file = temp.resolve("state.json");
+        StateStore state = new StateStore(file);
+        assertTrue(state.commit("", "first"));
+        assertFalse(state.commit("", "second"));
+        assertEquals(2L, new StateStore(file).revision());
+        Files.createDirectory(temp.resolve("state.json.tmp"));
+        org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () -> state.commit("bad", "third"));
+        assertEquals(2L, state.revision());
+        assertEquals("", state.lastSha1());
+        assertEquals(2L, new StateStore(file).revision());
+    }
 }

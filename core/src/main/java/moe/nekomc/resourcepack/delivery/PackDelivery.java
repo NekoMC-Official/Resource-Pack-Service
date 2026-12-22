@@ -2,6 +2,7 @@ package moe.nekomc.resourcepack.delivery;
 
 import java.util.List;
 import java.util.UUID;
+import moe.nekomc.resourcepack.pack.PackChannel;
 
 /**
  * 下发通道端口：把当前合成包推给某个玩家。
@@ -19,7 +20,7 @@ public interface PackDelivery {
      * 解析本次实际下发的地址与摘要。水印关闭时就是当前包；开启时是该玩家的变体。
      */
     default PackTarget resolve(UUID player, String sha1) {
-        return new PackTarget(baseUrl(), sha1 == null ? "" : sha1);
+        return new PackTarget(PackChannel.DEFAULT.url(baseUrl(), "/pack/merged.zip", sha1), sha1 == null ? "" : sha1);
     }
 
     /**
@@ -52,6 +53,10 @@ public interface PackDelivery {
 
     /** 合成成功后回调：记住最新地址与摘要，并同步 HTTP 出口的缓存标记。 */
     void publish(String url, String sha1);
+
+    /** 空态切换后撤回在线玩家的本通道包。 */
+    default void remove(UUID packUuid) {
+    }
 
     /** 状态页上的下发方式名称。 */
     default String name() {

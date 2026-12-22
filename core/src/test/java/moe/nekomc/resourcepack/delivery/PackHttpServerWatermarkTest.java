@@ -151,4 +151,17 @@ class PackHttpServerWatermarkTest {
         assertTrue(variantUrl.endsWith("/rps/pack/v/" + variant.sha1()), variantUrl);
         assertTrue(variantUrl.startsWith("http://127.0.0.1:" + server.port() + "/rps/"), variantUrl);
     }
+
+    @Test
+    void digestRoutePreservesProxyPrefixAndRevocationAlsoRetiresVariants() throws Exception {
+        String origin = "http://localhost:" + server.port();
+        server.publish(origin + "/proxy/packs/default/" + baseSha1 + ".zip?q=one", baseSha1);
+        var variant = watermark.variantFor(PLAYER, "Alex");
+        assertEquals(origin + "/proxy/pack/v/" + variant.sha1() + "?q=one", server.variantUrl(variant.sha1()));
+        server.publish("", "");
+        var response = client.send(HttpRequest.newBuilder(URI.create(baseUrl).resolve("/pack/v/" + variant.sha1()))
+                .build(), HttpResponse.BodyHandlers.discarding());
+        assertEquals(404, response.statusCode());
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+    }
 }

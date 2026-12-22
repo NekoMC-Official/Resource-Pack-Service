@@ -4,12 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
-/**
- * 构建输入的指纹：来源元信息（含文件大小与修改时间）与影响产物内容的配置。
- *
- * <p>只用于判断"这一轮是否与上一轮完全相同"，不做内容哈希；文件内容变化只要改变大小或
- * 修改时间即可被发现。</p>
- */
+/** 构建输入指纹，包含真实路径、内容摘要与合并配置。 */
 public final class SourceFingerprint {
 
     private final MessageDigest digest;
