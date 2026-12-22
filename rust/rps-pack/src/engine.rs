@@ -252,18 +252,14 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
 
     let mut ranges = Vec::new();
     for reader in &readers {
-        if let Some(target) = request.target_format {
-            let Some(meta) = &reader.mcmeta else {
-                return err(format!(
-                    "{} 缺少 pack.mcmeta，无法校验目标 {target}",
-                    reader.id
-                ));
-            };
-            mcmeta::check_target(meta, &reader.id, target)?;
-        }
         if let Some(meta) = &reader.mcmeta {
             let (low, high) = mcmeta::bounds(meta, &reader.id)?;
-            ranges.push((reader.id.clone(), low, high));
+            ranges.push((&reader.id, low, high));
+        } else if let Some(target) = request.target_format {
+            return err(format!(
+                "{} 缺少 pack.mcmeta，无法校验目标 {target}",
+                reader.id
+            ));
         }
     }
 
@@ -294,7 +290,12 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
             })
             .collect::<Vec<_>>()
             .join(", ");
-        return err(format!("格式区间无交集：{detail}"));
+        return err(format!("pack.mcmeta 格式区间无交集：{detail}"));
+    }
+    if let Some(target) = request.target_format {
+        for (id, low, high) in &ranges {
+            mcmeta::check_bounds(id, *low, *high, target)?;
+        }
     }
     let (format_min, format_max) = (lower.0, upper.0);
     let format = if request.format > 0 {

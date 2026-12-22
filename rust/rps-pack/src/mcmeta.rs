@@ -72,6 +72,10 @@ pub fn interval(mcmeta: &Value, source_id: &str) -> Result<(i64, i64)> {
 
 pub fn check_target(meta: &Value, id: &str, target: i64) -> Result<()> {
     let (low, high) = bounds(meta, id)?;
+    check_bounds(id, low, high, target)
+}
+
+pub(crate) fn check_bounds(id: &str, low: Version, high: Version, target: i64) -> Result<()> {
     if !(low.0..=high.0).contains(&target) {
         return err(format!(
             "{id} pack.mcmeta 格式 {}..{} 不覆盖目标 {target}",

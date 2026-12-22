@@ -1231,8 +1231,17 @@ fn minor_intersection_must_be_nonempty_and_survive_output() {
         "{error}"
     );
     assert!(!out.exists());
+    req.target_format = Some(98);
+    let error = merge(&req, &dir, &out).unwrap_err().to_string();
+    assert!(error.contains("无交集"), "{error}");
     write(&a, 1, 5);
     write(&b, 3, 8);
+    let error = merge(&req, &dir, &out).unwrap_err().to_string();
+    assert!(
+        error.contains("left") && error.contains("目标 98"),
+        "{error}"
+    );
+    req.target_format = Some(97);
     let (_, entries) = merge_ok(&req, &dir, &out);
     let meta: serde_json::Value =
         serde_json::from_slice(entry(&entries, "pack.mcmeta").unwrap()).unwrap();

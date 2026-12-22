@@ -46,7 +46,7 @@ class RustPackMergerTest {
 
     @Test
     void rejectsNonCanonicalGuardPaths() {
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+        assertThrows(IllegalArgumentException.class,
                 () -> new MergeGuards(List.of("assets\\*/items/*.json"), "error", 97));
     }
 
