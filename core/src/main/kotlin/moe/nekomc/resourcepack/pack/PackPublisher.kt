@@ -113,6 +113,14 @@ class PackPublisher(private val plugin: PackHost) {
         false
     }
 
+    /** 旧发布器已停用，新发布器尚未激活，进退服与重载由通道管理器串行处理。 */
+    internal fun inheritEarlyJoins(previous: PackPublisher) {
+        synchronized(previous.earlyJoins) {
+            earlyJoins.addAll(previous.earlyJoins)
+            previous.earlyJoins.clear()
+        }
+    }
+
     fun playerLeft(player: UUID) {
         synchronized(earlyJoins) { earlyJoins.remove(player) }
         fanoutOrNull()?.playerLeft(player)
@@ -372,7 +380,7 @@ class PackPublisher(private val plugin: PackHost) {
             try {
                 synchronized(earlyJoins) {
                     if (result != null && earlyJoins.isNotEmpty()) fanout()?.enqueue(earlyJoins.toList(), sha1, true)
-                    earlyJoins.clear()
+                    if (active.get()) earlyJoins.clear()
                 }
                 if (result != null && changed && announce) {
                     announce(result)

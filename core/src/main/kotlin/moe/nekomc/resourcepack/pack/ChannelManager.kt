@@ -92,7 +92,11 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
     private val receiptsByUuid = ConcurrentHashMap<UUID, PackReceipts>()
     internal fun receipts(uuid: UUID) = receiptsByUuid.computeIfAbsent(uuid) { PackReceipts() }
 
-    fun quit(player: UUID) = receiptsByUuid.values.forEach { it.quit(player) }
+    @Synchronized
+    fun quit(player: UUID) {
+        receiptsByUuid.values.forEach { it.quit(player) }
+        active.channels.values.forEach { it.publisher.playerLeft(player) }
+    }
 
     fun receiveRetired(uuid: UUID, player: UUID, connection: Any, status: PackStatus?) {
         if (all().none { it.channel.uuid() == uuid }) {
@@ -153,9 +157,11 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
                 throw IllegalArgumentException("HTTP 出口启动失败：" + error.message, error)
             }
         }
+        val successors = next.values.associateBy { it.channel.uuid() }
         for ((id, runtime) in old) {
             if (runtime === next[id]) continue
             runtime.close()
+            successors[runtime.channel.uuid()]?.publisher?.inheritEarlyJoins(runtime.publisher)
             http?.retire(id)
         }
         if (http !== server) http?.close()

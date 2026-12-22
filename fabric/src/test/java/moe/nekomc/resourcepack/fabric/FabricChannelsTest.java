@@ -288,6 +288,48 @@ class FabricChannelsTest {
     }
 
     @Test
+    void correctedSourceOnReloadPushesOnlyToWaitingPlayersStillOnline() throws Exception {
+        String config = """
+                channels:
+                  a:
+                    required: true
+                    push-mode: none
+                    sources: [{id: layer, path: '%s'}]
+                reconcile: {managed-channels: [a]}
+                """;
+        var channel = load(config.formatted(LAYER.resolveSibling("layer-bad-mcmeta.zip"))).channel("a");
+        var original = runtime("a").getPublisher();
+        var first = channel.rebuildAsync(false);
+        platform.tick();
+        var failed = first.get(10, TimeUnit.SECONDS);
+        assertFalse(failed.ok());
+        assertTrue(failed.error().contains("pack.mcmeta"), failed.error());
+
+        var online = UUID.randomUUID();
+        var left = UUID.randomUUID();
+        var removed = new ArrayList<UUID>();
+        platform.channels().join(online, removed::add);
+        platform.channels().join(left, removed::add);
+        assertEquals(List.of(channel.packUuid(), channel.packUuid()), removed);
+        platform.channels().quit(left);
+
+        load(config.formatted(LAYER));
+        var replacement = runtime("a").getPublisher();
+        assertNotSame(original, replacement);
+        var retry = channel.rebuildAsync(false);
+        platform.tick();
+        var ready = retry.get(10, TimeUnit.SECONDS);
+        assertTrue(ready.ok(), ready.error());
+        var fanout = replacement.fanoutOrNull();
+        assertNotNull(fanout);
+        assertEquals(1, fanout.stats().getQueued());
+        // 同一玩家、同一摘要的重复请求应被去重，验证队列里确实是在线玩家。
+        fanout.enqueue(List.of(online), ready.sha1(), true);
+        assertEquals(1, fanout.stats().getQueued());
+        assertEquals(1, fanout.stats().getDropped());
+    }
+
+    @Test
     void managedJoinWithdrawsBeforeFirstEmptyBuild() throws Exception {
         var channel = load("channels: {a: {}}\nreconcile: {managed-channels: [a]}").channel("a");
         var removed = new ArrayList<UUID>();
