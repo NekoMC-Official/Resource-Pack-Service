@@ -121,7 +121,9 @@ class WatermarkServiceTest {
         other[30] ^= 0x01;
         Path next = tempDir.resolve("next.zip");
         Files.write(next, other);
-        service.reset(next, sha1(other));
+        Runnable activate = service.prepareReset(next, sha1(other));
+        assertNotNull(service.find(variant.sha1()));
+        activate.run();
         assertNull(service.find(variant.sha1()));
     }
 

@@ -160,7 +160,12 @@ class RpsCommand(private val plugin: CommandHost) {
     }
 
     private fun reload(sender: CommandSenderRef) {
-        plugin.reload()
+        try {
+            plugin.reload()
+        } catch (error: IllegalArgumentException) {
+            sender.sendMessage(PackMessages.error("配置重载失败：" + (error.message ?: "配置参数无效")))
+            return
+        }
         sender.sendMessage(PackMessages.ok("配置已重载，正在重新合成"))
     }
 

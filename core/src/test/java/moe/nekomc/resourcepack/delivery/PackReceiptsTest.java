@@ -9,71 +9,110 @@ import moe.nekomc.resourcepack.api.PackStatus;
 import org.junit.jupiter.api.Test;
 
 class PackReceiptsTest {
-    private final PackReceipts receipts = new PackReceipts();
     private final UUID player = UUID.randomUUID();
     private final Object connection = new Object();
-    private final PackTarget a = new PackTarget("one", "a");
-    private final PackTarget b = new PackTarget("two", "b");
+    private final PackTarget a = new PackTarget("a", "A");
+    private final PackTarget b = new PackTarget("b", "B");
     private final List<String> packets = new ArrayList<>();
+    private final List<Runnable> timers = new ArrayList<>();
+    private final PackReceipts receipts = new PackReceipts();
 
-    private PackReceipts.Attempt send(PackTarget target) {
-        return receipts.send(player, connection, target, target.sha1(),
-                () -> packets.add("pop"), () -> packets.add(target.sha1()));
+    private PackReceipts.Route route(boolean required) {
+        return new PackReceipts.Route(() -> true, () -> packets.add("pop"), timers::add,
+                required ? () -> packets.add("disconnect") : null);
     }
 
-    private void assertUnattributed(PackReceipts.Attempt replacement) {
-        assertTrue(replacement.isolated());
-        for (PackStatus late : List.of(PackStatus.LOADED, PackStatus.DECLINED, PackStatus.FAILED,
-                PackStatus.PENDING, PackStatus.INVALID_URL, PackStatus.LOADED)) {
-            var receipt = receipts.receive(player, connection, b, late);
-            assertNull(receipt, "过期回执必须在写入状态或触发断开之前丢弃");
-            assertFalse(receipts.current(player, connection, b, replacement));
+    private void send(PackTarget target, boolean required) {
+        receipts.send(player, connection, target, target.sha1(), route(required), () -> packets.add(target.sha1()));
+    }
+
+    @Test
+    void supersededTerminalOnlyReleasesLatestPushAndRequiredStillApplies() {
+        for (var late : new PackStatus[]{PackStatus.LOADED, PackStatus.DECLINED, PackStatus.FAILED,
+                PackStatus.INVALID_URL, null}) {
+            for (boolean withdraw : List.of(false, true)) {
+                receipts.quit(player);
+                packets.clear();
+                timers.clear();
+                send(a, true);
+                if (withdraw) receipts.withdraw(player, connection, route(true));
+                send(b, true);
+                assertEquals(List.of("A"), packets);
+                assertTrue(receipts.sent(player, connection, b));
+                assertNull(receipts.receive(player, connection, b, PackStatus.PENDING));
+                assertNull(receipts.receive(player, connection, b, late));
+                assertEquals(List.of("A", "pop", "B"), packets);
+                assertEquals(1, timers.size());
+                timers.getFirst().run();
+                assertEquals(List.of("A", "pop", "B"), packets);
+
+                for (PackStatus refusal : List.of(PackStatus.DECLINED, PackStatus.FAILED, PackStatus.INVALID_URL)) {
+                    var actual = receipts.receive(player, connection, b, refusal);
+                    assertEquals("B", actual.sha1());
+                    assertTrue(receipts.current(player, connection, b, actual));
+                    assertTrue(PackReceipts.mustDisconnect(true, refusal));
+                    assertFalse(PackReceipts.mustDisconnect(false, refusal));
+                    send(b, true);
+                    assertFalse(receipts.current(player, connection, b, actual));
+                }
+                assertEquals("B", receipts.receive(player, connection, b, PackStatus.LOADED).sha1());
+                assertFalse(PackReceipts.mustDisconnect(true, PackStatus.LOADED));
+            }
         }
     }
 
     @Test
-    void interruptedPushPopsFirstAndNeverAttributesLateSuccessRejectionOrFailure() {
-        send(a);
-        assertNotNull(receipts.receive(player, connection, a, PackStatus.PENDING));
-        assertUnattributed(send(b));
-        assertEquals(List.of("a", "pop", "b"), packets);
+    void timeoutUsesLatestPolicyAndOriginalDeadline() {
+        send(a, true);
+        receipts.withdraw(player, connection, route(false));
+        send(b, true);
+        assertEquals(240, PackReceipts.TIMEOUT_TICKS);
+        assertEquals(1, timers.size());
+        timers.getFirst().run();
+        assertEquals(List.of("A", "disconnect"), packets);
+        assertNull(receipts.receive(player, connection, b, PackStatus.DECLINED));
     }
 
     @Test
-    void retiredAndDiscardedReceiptsCannotEndAnotherRound() {
-        send(a);
-        assertNull(receipts.receive(player, connection, a, null));
-        assertNull(receipts.receive(player, connection, b, PackStatus.LOADED));
-        assertUnattributed(send(b));
+    void optionalTimeoutAdvancesAndOldTimerCannotDisruptAnotherAttempt() {
+        send(a, false);
+        send(b, false);
+        timers.getFirst().run();
+        send(a, true);
+        timers.getFirst().run();
+        assertEquals(List.of("A", "pop", "B"), packets);
+        assertNull(receipts.receive(player, connection, a, PackStatus.FAILED));
+        assertEquals(List.of("A", "pop", "B", "pop", "A"), packets);
+        assertEquals("A", receipts.receive(player, connection, a, PackStatus.LOADED).sha1());
     }
 
     @Test
-    void withdrawalAndRepushPreserveIsolationUntilReconnect() {
-        send(a);
-        receipts.withdraw(player, connection, () -> packets.add("pop"));
-        assertNull(receipts.receive(player, connection, a, PackStatus.DECLINED));
-        assertUnattributed(send(b));
-        assertEquals(List.of("a", "pop", "b"), packets);
+    void withdrawalSupersedesQueuedPushThenLeavesConnectionIdle() {
+        receipts.withdraw(player, connection, route(true));
+        send(a, true);
+        send(b, true);
+        receipts.withdraw(player, connection, route(true));
+        assertEquals(List.of("pop", "A"), packets);
+        assertNull(receipts.receive(player, connection, b, PackStatus.DECLINED));
+        assertFalse(receipts.sent(player, connection, b));
+        send(b, true);
+        assertNotNull(receipts.receive(player, connection, b, PackStatus.LOADED));
+        send(a, true);
+        assertNotNull(receipts.receive(player, connection, a, PackStatus.LOADED));
+        receipts.withdraw(player, connection, route(true));
+        assertEquals(List.of("pop", "A", "pop", "B", "pop", "A", "pop"), packets);
+    }
+
+    @Test
+    void reconnectInvalidatesTimersAndOldReceipts() {
+        send(a, true);
+        send(b, true);
         receipts.quit(player);
         Object next = new Object();
-        var fresh = receipts.send(player, next, b, "variant", () -> fail(), () -> {});
+        receipts.send(player, next, b, "variant", route(true), () -> packets.add("variant"));
+        timers.getFirst().run();
         assertNull(receipts.receive(player, connection, b, PackStatus.DECLINED));
-        assertSame(fresh, receipts.receive(player, next, b, PackStatus.LOADED));
-        assertEquals("variant", fresh.sha1());
-    }
-
-    @Test
-    void completedRoundsRemainTrackableAndDelayedKickRequiresExactAttempt() {
-        var first = send(a);
-        assertSame(first, receipts.receive(player, connection, a, PackStatus.DECLINED));
-        assertTrue(receipts.current(player, connection, a, first));
-        assertNull(receipts.receive(player, connection, a, PackStatus.DECLINED));
-        var retry = send(a);
-        assertFalse(receipts.current(player, connection, a, first));
-        assertSame(retry, receipts.receive(player, connection, a, PackStatus.LOADED));
-        var next = send(b);
-        assertFalse(next.isolated());
-        assertSame(next, receipts.receive(player, connection, b, PackStatus.LOADED));
-        assertEquals(List.of("a", "a", "b"), packets);
+        assertEquals("variant", receipts.receive(player, next, b, PackStatus.LOADED).sha1());
+        assertEquals(List.of("A", "variant"), packets);
     }
 }

@@ -2,68 +2,112 @@ package moe.nekomc.resourcepack.delivery;
 
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import moe.nekomc.resourcepack.api.PackStatus;
 
-/** 每条连接由玩家线程串行驱动。重载保留在途记录，重连才清除不确定性。 */
+/** 同一连接的请求、回执和超时均由玩家线程执行，重载保留在途轮次。 */
 public final class PackReceipts {
+    public static final int TIMEOUT_TICKS = 240;
+    public static final String RECONNECT = "必装资源包同步超时，请重新连接服务器。";
     private final ConcurrentHashMap<UUID, Attempt> attempts = new ConcurrentHashMap<>();
+
+    public record Route(BooleanSupplier valid, Runnable pop, Consumer<Runnable> later, Runnable reconnect) {}
+
+    private record Request(Attempt next, Route route, Runnable push) {}
 
     public static final class Attempt {
         private final Object connection;
         private final PackTarget publication;
         private final String sha1;
-        private final boolean isolated;
-        private boolean awaiting;
+        private volatile boolean awaiting = true;
+        private volatile Request queued;
 
-        private Attempt(Object connection, PackTarget publication, String sha1, boolean isolated) {
+        private Attempt(Object connection, PackTarget publication, String sha1) {
             this.connection = connection;
             this.publication = publication;
             this.sha1 = sha1;
-            this.isolated = isolated;
-            this.awaiting = publication != null;
         }
 
         public String sha1() { return sha1; }
-        public boolean isolated() { return isolated; }
     }
 
-    /** 协议只回传通道 UUID。打断未结束的轮次后，后续回执无法证明属于哪个包。 */
-    public Attempt send(UUID id, Object connection, PackTarget publication, String sha1, Runnable pop, Runnable push) {
-        Attempt old = attempts.get(id);
-        boolean same = old != null && old.connection == connection;
-        boolean interrupted = same && old.awaiting;
-        Attempt next = new Attempt(connection, publication, sha1, interrupted || same && old.isolated);
-        if (interrupted) pop.run();
-        attempts.put(id, next);
-        push.run();
-        return next;
+    public void send(UUID id, Object connection, PackTarget publication, String sha1, Route route, Runnable push) {
+        submit(id, connection, new Request(new Attempt(connection, publication, sha1), route, push));
     }
 
-    public void withdraw(UUID id, Object connection, Runnable pop) {
+    public void withdraw(UUID id, Object connection, Route route) {
+        submit(id, connection, new Request(null, route, null));
+    }
+
+    private void submit(UUID id, Object connection, Request request) {
         Attempt old = attempts.get(id);
-        boolean uncertain = old != null && old.connection == connection && (old.awaiting || old.isolated);
-        attempts.put(id, new Attempt(connection, null, "", uncertain));
-        pop.run();
+        if (old != null && old.connection != connection) old = null;
+        if (old != null && old.awaiting) {
+            // 协议只回传通道 UUID。只保留最新目标，连续替换不能延长等待期限。
+            boolean first = old.queued == null;
+            old.queued = request;
+            Attempt waiting = old;
+            if (first) request.route.later.accept(() -> timeout(id, waiting));
+            return;
+        }
+        dispatch(id, old, request);
+    }
+
+    private void dispatch(UUID id, Attempt old, Request request) {
+        if (!request.route.valid.getAsBoolean()) return;
+        if (old != null || request.next == null) request.route.pop.run();
+        if (request.next == null) {
+            if (old != null) attempts.remove(id, old);
+        } else {
+            attempts.put(id, request.next);
+            request.push.run();
+        }
+    }
+
+    private void timeout(UUID id, Attempt waiting) {
+        Request request = waiting.queued;
+        if (attempts.get(id) != waiting || request == null) return;
+        waiting.queued = null;
+        waiting.awaiting = false;
+        if (request.route.reconnect != null) {
+            request.route.reconnect.run();
+        } else {
+            dispatch(id, waiting, request);
+        }
     }
 
     public Attempt receive(UUID id, Object connection, PackTarget publication, PackStatus status) {
         Attempt attempt = attempts.get(id);
-        if (attempt == null || attempt.connection != connection || !attempt.awaiting || attempt.isolated) return null;
-        // 丢弃通知也可能来自上一个已经加载的包，不能用它结束新轮次。
-        if (attempt.publication != publication || status == null) return null;
-        if (status != PackStatus.PENDING) attempt.awaiting = false;
-        return attempt;
+        if (attempt == null || attempt.connection != connection || !attempt.awaiting) return null;
+        Request queued = attempt.queued;
+        if (status != PackStatus.PENDING) {
+            attempt.awaiting = false;
+            if (queued != null) {
+                attempt.queued = null;
+                dispatch(id, attempt, queued);
+                return null;
+            }
+        }
+        return queued == null && status != null && attempt.publication == publication ? attempt : null;
+    }
+
+    public static boolean mustDisconnect(boolean required, PackStatus status) {
+        return required && (status == PackStatus.DECLINED || status == PackStatus.FAILED || status == PackStatus.INVALID_URL);
     }
 
     /** 延迟断开必须仍对应同一次推送，包括同摘要手动重推。 */
     public boolean current(UUID id, Object connection, PackTarget publication, Attempt attempt) {
         return attempt != null && attempts.get(id) == attempt && attempt.connection == connection
-                && attempt.publication == publication && !attempt.isolated;
+                && attempt.publication == publication && attempt.queued == null;
     }
 
     public boolean sent(UUID id, Object connection, PackTarget publication) {
         Attempt attempt = attempts.get(id);
-        return attempt != null && attempt.connection == connection && attempt.publication == publication;
+        if (attempt == null || attempt.connection != connection) return false;
+        Request queued = attempt.queued;
+        Attempt target = queued == null ? attempt : queued.next;
+        return target != null && target.publication == publication;
     }
 
     public void quit(UUID id) {

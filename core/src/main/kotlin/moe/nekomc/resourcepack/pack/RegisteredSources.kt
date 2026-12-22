@@ -39,6 +39,9 @@ class RegisteredSources(
     override fun batchAndRebuildAsync(
         upserts: List<PackSource>, removals: Set<String>, forcePush: Boolean
     ): CompletableFuture<BuildResult> {
+        if (upserts.isEmpty() && removals.isEmpty()) {
+            return if (forcePush) host.rebuildAsync(true) else CompletableFuture.completedFuture(host.snapshot())
+        }
         if (!applyBatch(upserts, removals)) {
             return CompletableFuture.completedFuture(BuildResult.unavailable("来源批次无效：检查 id、文件及重复项"))
         }

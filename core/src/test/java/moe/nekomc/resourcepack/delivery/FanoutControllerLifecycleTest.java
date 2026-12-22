@@ -288,7 +288,8 @@ class FanoutControllerLifecycleTest {
         }
 
         @Override
-        public void publish(String url, String sha1) {
+        public Runnable prepare(String url, String sha1) {
+            throw new AssertionError();
         }
     }
 

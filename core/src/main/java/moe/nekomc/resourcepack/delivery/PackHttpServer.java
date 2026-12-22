@@ -426,12 +426,17 @@ public final class PackHttpServer implements AutoCloseable {
         }
     }
 
-    public synchronized void resetPublication() {
-        if (watermark != null) watermark.reset(null, "");
-        publication = null;
+    public synchronized void publish(String url, String sha1) {
+        prepare(url, sha1, true).run();
     }
 
-    public synchronized void publish(String url, String sha1) {
+    synchronized Runnable prepare(String url, String sha1) {
+        // 冷启动可选的旧别名必须在替换前关闭，避免它跟随尚未提交的文件。
+        if (publication != null && zipFile.equals(publication.file())) publication = null;
+        return prepare(url, sha1, false);
+    }
+
+    private Runnable prepare(String url, String sha1, boolean allowAlias) {
         String digest = sha1 == null ? "" : sha1.toLowerCase(Locale.ROOT);
         Path file = null;
         String original = "";
@@ -439,6 +444,7 @@ public final class PackHttpServer implements AutoCloseable {
             if (Sha1Hex.toBytes(digest) == null) throw new IllegalArgumentException("无效的 SHA-1");
             file = PackChannel.DEFAULT.file(zipFile.toAbsolutePath().getParent(), digest);
             if (!Files.isRegularFile(file)) {
+                if (!allowAlias) throw new IllegalStateException("找不到已校验的资源包：" + digest);
                 file = zipFile;
                 try {
                     original = Hashing.sha1Hex(file);
@@ -447,8 +453,15 @@ public final class PackHttpServer implements AutoCloseable {
                 }
             }
         }
-        if (watermark != null) watermark.reset(file, digest);
-        publication = new Publication(file, url == null ? "" : url, digest, original);
+        Publication next = new Publication(file, url == null ? "" : url, digest, original);
+        WatermarkService service = watermark;
+        Runnable reset = service == null ? null : service.prepareReset(file, digest);
+        return () -> {
+            synchronized (this) {
+                if (reset != null) reset.run();
+                publication = next;
+            }
+        };
     }
 
     /** 实际监听的端口；未启动时为 -1。 */

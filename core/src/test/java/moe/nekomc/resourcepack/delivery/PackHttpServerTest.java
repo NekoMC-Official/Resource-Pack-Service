@@ -292,6 +292,18 @@ class PackHttpServerTest {
             var response = client.send(HttpRequest.newBuilder(route).build(), HttpResponse.BodyHandlers.ofByteArray());
             assertEquals(200, response.statusCode());
             assertArrayEquals(BODY, response.body());
+            byte[] next = "next".getBytes(StandardCharsets.UTF_8);
+            String digest = sha1Hex(next);
+            Path file = PackChannel.DEFAULT.file(tempDir, digest);
+            Files.createDirectories(file.getParent());
+            Files.write(file, next);
+            Runnable activate = early.prepare(route.resolve(PackChannel.DEFAULT.path(digest)).toString(), digest);
+            Files.write(tempDir.resolve("merged.zip"), next);
+            assertEquals(503, client.send(HttpRequest.newBuilder(route).build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode());
+            activate.run();
+            assertArrayEquals(next, client.send(HttpRequest.newBuilder(route).build(),
+                    HttpResponse.BodyHandlers.ofByteArray()).body());
             early.publish("", "");
             assertEquals(404, client.send(HttpRequest.newBuilder(route).build(),
                     HttpResponse.BodyHandlers.discarding()).statusCode());

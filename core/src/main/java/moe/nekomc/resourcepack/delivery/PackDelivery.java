@@ -59,12 +59,29 @@ public interface PackDelivery {
     /** 当前对外下载地址（HTTP 出口或 delivery.http.public-url）；没有可用地址时返回空串。 */
     String baseUrl();
 
-    /** 合成成功后回调：记住最新地址与摘要，并同步 HTTP 出口的缓存标记。 */
-    void publish(String url, String sha1);
+    /** 先校验产物。返回的激活动作仅在状态提交后运行，不再执行可能失败的校验。 */
+    Runnable prepare(String url, String sha1);
 
-    /** 首次发布失败时恢复未就绪状态，不能把它当作成功发布的空态。 */
-    default void resetPublication() {
-        publish("", "");
+    default void publish(String url, String sha1) {
+        prepare(url, sha1).run();
+    }
+
+    /** HTTP 与玩家推送共用一次激活，失败或相同目标保留原回执关联。 */
+    final class Publication {
+        private volatile PackTarget current = new PackTarget("", "");
+
+        public PackTarget current() { return current; }
+
+        public void clear() { current = new PackTarget("", ""); }
+
+        public Runnable prepare(PackHttpServer server, String url, String sha1) {
+            var next = new PackTarget(url, sha1);
+            Runnable activate = server == null ? null : server.prepare(url, sha1);
+            return () -> {
+                if (activate != null) activate.run();
+                if (!next.equals(current)) current = next;
+            };
+        }
     }
 
     /** 空态切换后撤回在线玩家的本通道包。 */

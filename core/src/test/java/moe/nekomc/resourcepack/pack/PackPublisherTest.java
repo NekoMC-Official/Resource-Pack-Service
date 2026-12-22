@@ -27,6 +27,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import moe.nekomc.resourcepack.api.BuildResult;
 import moe.nekomc.resourcepack.api.PackSource;
+import moe.nekomc.resourcepack.api.PackStatus;
 import moe.nekomc.resourcepack.api.ResourcePackService;
 import moe.nekomc.resourcepack.command.CommandHost;
 import moe.nekomc.resourcepack.command.CommandSenderRef;
@@ -39,6 +40,7 @@ import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
+import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.merge.RustPackServe;
 import moe.nekomc.resourcepack.platform.ConfigSource;
 import moe.nekomc.resourcepack.platform.PlayerRef;
@@ -63,6 +65,9 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     private UUID removed;
     private int notices;
     private RuntimeException publishError;
+    private final Publication publication = new Publication();
+    private CountDownLatch commitWindow;
+    private String preparedUrl;
 
     @BeforeEach
     void start() throws IOException {
@@ -257,20 +262,57 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
 
     @Test
-    void stateWriteFailureRollsBackPublishedFileAndHttpPointer() throws Exception {
+    void failedCommitNeverExposesPendingDigestOrInvalidatesInFlightReceipts() throws Exception {
         sources.put(ZipSource.of("a", zip("first"), 1));
         BuildResult first = publisher.rebuildAsync(false).get();
         zip("other");
         Path blocked = dir.resolve(".rps-staging");
         Files.delete(blocked);
         Files.createFile(blocked);
-        var failed = publisher.rebuildAsync(true).get();
+        var original = publication.current();
+        var receipts = new PackReceipts();
+        UUID player = UUID.randomUUID();
+        var route = new PackReceipts.Route(() -> true, () -> fail(), task -> fail(), () -> fail());
+        receipts.send(player, this, original, first.sha1(), route, () -> {});
+        UUID rejected = UUID.randomUUID();
+        receipts.send(rejected, this, original, first.sha1(), route, () -> {});
+        var delayed = receipts.receive(rejected, this, original, PackStatus.DECLINED);
+        assertNotNull(delayed);
+        preparedUrl = null;
+        commitWindow = new CountDownLatch(1);
+        CompletableFuture<BuildResult> pending;
+        synchronized (state) {
+            pending = publisher.rebuildAsync(true);
+            assertTrue(commitWindow.await(5, TimeUnit.SECONDS));
+            assertNotEquals(first.url(), preparedUrl);
+            assertNotEquals(first.sha1(), Hashing.sha1Hex(config.outputDir().resolve("merged.zip")));
+            try (var readers = Executors.newFixedThreadPool(4)) {
+                var checks = IntStream.range(0, 4).mapToObj(i -> readers.submit(() -> {
+                    for (int n = 0; n < 8; n++) {
+                        assertEquals(first.sha1(), Hashing.sha1Hex(get(baseUrl()).body()));
+                        assertUnavailable(404, preparedUrl);
+                        assertSame(original, publication.current());
+                    }
+                })).toList();
+                for (var check : checks) check.get(10, TimeUnit.SECONDS);
+            }
+            assertFalse(pending.isDone());
+        }
+        var failed = pending.get(5, TimeUnit.SECONDS);
         assertFalse(failed.ok());
+        assertTrue(failed.error().contains("写入发布状态失败"));
+        assertSame(original, publication.current());
+        assertTrue(receipts.current(rejected, this, publication.current(), delayed));
+        var attempt = receipts.receive(player, this, publication.current(), PackStatus.LOADED);
+        assertEquals(first.sha1(), attempt.sha1());
+        assertTrue(receipts.current(player, this, publication.current(), attempt));
+        assertUnavailable(404, preparedUrl);
         assertEquals(first.sha1(), Hashing.sha1Hex(get(first.url()).body()));
         assertEquals(first.sha1(), Hashing.sha1Hex(config.outputDir().resolve("merged.zip")));
         assertEquals(first.revision(), new StateStore(dir.resolve("state.json")).revision());
         Files.delete(blocked);
         assertTrue(publisher.rebuildAsync(true).get().ok());
+        assertFalse(receipts.current(rejected, this, publication.current(), delayed));
         assertEquals(1, notices);
     }
 
@@ -303,12 +345,27 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
 
     @Test
+    void emptyBatchReadsSnapshotUnlessForcedToRebuildAndAnnounce() throws Exception {
+        sources.put(ZipSource.of("a", zip("first"), 1));
+        var first = publisher.rebuildAsync(false).get();
+        zip("second");
+        var cached = service.batchAndRebuildAsync(List.of(), Set.of(), false);
+        assertTrue(cached.isDone());
+        assertEquals(first, cached.join());
+        var next = service.batchAndRebuildAsync(List.of(), Set.of(), true).get();
+        assertTrue(next.ok());
+        assertEquals(first.revision() + 1, next.revision());
+        assertEquals(1, notices);
+    }
+
+    @Test
     void pushCommandStopsBeforeFanoutForEmptyPublication() throws Exception {
         assertTrue(publisher.rebuildAsync(false).get().empty());
         var host = (CommandHost) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[]{CommandHost.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "delivery" -> this;
                     case "publisher" -> publisher;
+            case "reload" -> throw new IllegalArgumentException("delivery.http.public-url 必须是有效的 HTTP(S) 绝对地址");
                     default -> throw new AssertionError(method.getName());
                 });
         var replies = new java.util.ArrayList<String>();
@@ -321,6 +378,8 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         assertTrue(new RpsCommand(host).execute(console, List.of("push")));
         assertTrue(replies.getFirst().contains("没有可推送"));
         assertNull(publisher.fanoutOrNull());
+        assertTrue(new RpsCommand(host).execute(console, List.of("reload")));
+        assertTrue(replies.getLast().contains("delivery.http.public-url"));
     }
 
     @Test
@@ -498,7 +557,10 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     public RpsConfig config() { return config; }
     public Logger logger() { return Logger.getAnonymousLogger(); }
     public Path dataFolder() { return dir; }
-    public StateStore stateStore() { return state; }
+    public StateStore stateStore() {
+        if (commitWindow != null && preparedUrl != null) commitWindow.countDown();
+        return state;
+    }
     public SourceRegistry registry() { return sources; }
     public EngineConfig engineConfig() {
         String binary = System.getenv("RPS_PACK_BIN");
@@ -513,15 +575,16 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     public Cancellable runAsyncTimer(long delay, long interval, Runnable task) { throw new AssertionError(); }
     public PackDelivery delivery() { return this; }
     public String baseUrl() { return "http://localhost:" + http.port() + http.urlPath(); }
-    public void publish(String url, String sha1) {
+    public Runnable prepare(String url, String sha1) {
         if (publishError != null) {
             var once = publishError;
             publishError = null;
             throw once;
         }
-        http.publish(url, sha1);
+        preparedUrl = url;
+        return publication.prepare(http, url, sha1);
     }
-    public void resetPublication() { http.resetPublication(); }
+    public BuildResult snapshot() { return publisher.buildResult(); }
     public void remove(UUID packUuid) { removed = packUuid; }
     public void rebuild(boolean announce) { publisher.rebuild(announce); }
     public CompletableFuture<BuildResult> rebuildAsync(boolean announce) { return publisher.rebuildAsync(announce); }

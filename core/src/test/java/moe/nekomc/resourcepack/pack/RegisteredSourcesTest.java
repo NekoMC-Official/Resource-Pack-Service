@@ -75,8 +75,13 @@ class RegisteredSourcesTest {
     @Test
     void emptyBatchDoesNotMutateOrRequestRebuild() {
         assertFalse(service().batch(List.of(), Set.of()));
+        var cached = service().batchAndRebuildAsync(List.of(), Set.of(), false);
+        assertTrue(cached.isDone());
+        assertEquals("abc", cached.join().sha1());
         assertTrue(rebuilds.isEmpty());
         assertEquals(0, registry.revision());
+        service().batchAndRebuildAsync(List.of(), Set.of(), true).join();
+        assertEquals(List.of(true), rebuilds);
     }
 
     @Test

@@ -73,16 +73,28 @@ public final class WatermarkService {
 
     /** 合成包发布后调用：缓存前缀摘要，清空上一版变体。 */
     public synchronized void reset(Path path, String sha1) {
-        variants.clear();
-        base = null;
+        prepareReset(path, sha1).run();
+    }
+
+    Runnable prepareReset(Path path, String sha1) {
+        Base next = readBase(path, sha1);
+        return () -> {
+            synchronized (this) {
+                variants.clear();
+                base = next;
+            }
+        };
+    }
+
+    private Base readBase(Path path, String sha1) {
         if (!"comment".equals(mode) || path == null || sha1 == null || sha1.isBlank()) {
-            return;
+            return null;
         }
         try {
             long size = Files.size(path);
             if (size < 22) {
                 logger.warning("水印已关闭：合成包小于 22 字节，无法追加 EOCD 注释");
-                return;
+                return null;
             }
             byte[] signature = new byte[4];
             try (InputStream input = Files.newInputStream(path)) {
@@ -103,7 +115,7 @@ public final class WatermarkService {
             }
             if (signature[0] != 'P' || signature[1] != 'K' || signature[2] != 5 || signature[3] != 6) {
                 logger.warning("水印已关闭：合成包末尾不是 EOCD 签名，无法安全追踪");
-                return;
+                return null;
             }
             byte[] tail = new byte[2];
             try (InputStream input = Files.newInputStream(path)) {
@@ -120,15 +132,15 @@ public final class WatermarkService {
                 }
                 if (input.read(tail) != 2 || tail[0] != 0 || tail[1] != 0) {
                     logger.warning("水印已关闭：合成包 EOCD 已有注释，无法安全追加");
-                    return;
+                    return null;
                 }
                 MessageDigest digest = MessageDigest.getInstance("SHA-1");
                 copyPrefix(path, size - 2, digest);
-                base = new Base(path, sha1, size, Files.getLastModifiedTime(path), digest);
+                return new Base(path, sha1, size, Files.getLastModifiedTime(path), digest);
             }
         } catch (Exception error) {
             logger.warning("水印初始化失败，按明包下发：" + (error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage()));
-            base = null;
+            return null;
         }
     }
 

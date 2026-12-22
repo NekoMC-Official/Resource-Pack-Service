@@ -318,9 +318,9 @@ class PackPublisher(private val plugin: PackHost) {
                     val backup = if (Files.isRegularFile(target)) staging("backup").also {
                         Files.copy(target, it, StandardCopyOption.REPLACE_EXISTING)
                     } else null
+                    val activate = delivery.prepare(url, sha1)
                     Files.move(alias, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                    try {
-                        delivery.publish(url, sha1)
+                    val committed = try {
                         commit(sha1, builtAt)
                     } catch (error: Throwable) {
                         try {
@@ -329,14 +329,10 @@ class PackPublisher(private val plugin: PackHost) {
                         } catch (rollback: Exception) {
                             plugin.logger().severe("恢复合成包别名失败：" + detail(rollback))
                         }
-                        try {
-                            if (previous.revision() == 0L) delivery.resetPublication()
-                            else delivery.publish(previous.url(), previous.sha1())
-                        } catch (rollback: Exception) {
-                            plugin.logger().severe("恢复下载入口失败：" + detail(rollback))
-                        }
                         throw error
                     }
+                    activate.run()
+                    committed
                 }
                 // 旧摘要已下线，旧队列的下载窗口不能阻塞新包，也不能再重试旧地址。
                 if (result != null && previous.ready() && sha1 != previous.sha1()) fanoutRef.getAndSet(null)?.close()
