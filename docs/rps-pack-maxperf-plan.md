@@ -400,7 +400,7 @@ zip crate 9.8.2 的写出路径每条目都有 HashMap 插入、头部 Vec 分�
 
 ### 18.2 预算与守门
 
-- 硬上限：paper ≤ 2,750,000 B（+240 KB，9.6%）、fabric ≤ 2,900,000 B（+241 KB，9.1%）。超过即视为引入不该有的依赖。
+- 多通道与合包护栏加入后，Linux x86_64 实测 Paper 2,813,606 B、Fabric 2,957,856 B。硬上限分别为 3,000,000 B、3,150,000 B，预留 186,394 B 和 192,144 B 供平台与工具链差异使用。
 - CI 增加一步 Assert jar size：读 build/libs 下两个 jar 的字节数，超限 exit 1；与现有 Assert bundled merger 并列。
 - 每完成一个切片，把两个 jar 的体积记进本计划的验证小节（§33、§35、§38 等）；单次改动增长 >50 KB 必须在 commit message 说明理由。
 - 体积按「压缩后」算（jar 本身是 zip），所以代码行数增长的影响远小于依赖增长：新增 2,000 行 Rust 约 +30–60 KB，新增一个大依赖可能 +400 KB。
@@ -420,7 +420,7 @@ zip crate 9.8.2 的写出路径每条目都有 HashMap 插入、头部 Vec 分�
 
 ### 18.4 已有裁剪（保持）
 
-strip、lto = "fat"、codegen-units = 1 已开；panic = "abort" 在 release profile 打开（测试用 dev profile，catch_unwind 不受影响，但工作线程的 catch_unwind 需要 release 下仍能捕获 —— 若不行则退回 unwind，用体积换正确性）；不新增第四方 JiJ 依赖，core / kotlin-stdlib / snakeyaml 已是白名单。
+Rust release 使用 `opt-level = 3`、`strip = true`、`lto = true` 和 `codegen-units = 1`，保留默认的 panic 展开行为。Fabric 只嵌套 core、kotlin-stdlib 和 snakeyaml 三个 jar。
 
 ### 18.5 与多核的联动
 

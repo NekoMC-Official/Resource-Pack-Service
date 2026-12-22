@@ -133,16 +133,24 @@ class FanoutControllerLifecycleTest {
 
     @Test
     void joinTaskDoesNotBlockBroadcast() {
-        FanoutController controller = controller(64, 1_000, 1, false);
+        int jitterMs = 1_000;
+        FanoutController controller = controller(64, jitterMs, 1, false);
         UUID joining = UUID.randomUUID();
         UUID broadcast = UUID.randomUUID();
-        controller.enqueue(List.of(joining), "sha", true, clock.get());
+        // 抖动可能为零，让进服任务的最早到期时间也晚于当前 tick。
+        long joinAt = clock.get() + 1;
+        controller.enqueue(List.of(joining), "sha", true, joinAt);
         controller.enqueue(List.of(broadcast), "sha", false, clock.get());
 
         scheduler.tick();
         assertTrue(delivery.pushed.contains(broadcast), "未到期的进服任务不能挡住广播");
         assertTrue(!delivery.pushed.contains(joining));
         assertEquals(1, controller.stats().getQueued());
+
+        clock.set(joinAt + jitterMs);
+        scheduler.tick();
+        assertEquals(List.of(broadcast, joining), delivery.pushed);
+        assertEquals(0, controller.stats().getQueued());
         controller.close();
     }
 
