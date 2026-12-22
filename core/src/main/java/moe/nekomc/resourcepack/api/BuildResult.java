@@ -45,6 +45,8 @@ public record BuildResult(
     }
 
     public BuildResult {
+        if (channel == null || channel.isBlank()) channel = PackChannel.DEFAULT.id();
+        if (packUuid == null) packUuid = new PackChannel(channel).uuid();
         includedSources = empty || includedSources == null ? Map.of() : Map.copyOf(includedSources);
         sha1 = sha1 == null ? "" : sha1;
         url = url == null ? "" : url;
