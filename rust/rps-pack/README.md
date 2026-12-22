@@ -1,7 +1,7 @@
 # rps-pack
 
 资源包合并器的独立实现，供插件以子进程方式调用，也可在 CI 中单独运行。
-协议见 [docs/design.md](../../docs/design.md) 第 4 节（合并语义）与第 6 节（rps-pack 协议）。
+协议见 [docs/design.md](../../docs/design.md) 第 5 节（合并语义）与第 6 节（构建与换代）。
 
 ## 用法
 
@@ -18,19 +18,25 @@ echo '{"format":0,"description":"test","policy":"override","json_merge":true,
 - 失败 exit 2，stdout 一行 `{ok:false,error}`，诊断写 stderr。
 - 用法错误 exit 64。
 
+## 可选校验
+
+`merge` 可重复使用 `--protect-path 'assets/*/items/*.json'` 与 `--protect-path 'assets/*/models/*.json'`。星号可跨目录。不同来源竞争整文件时，`--protected-conflict warn` 记录路径与来源并继续原策略，`error` 拒绝写出。`--target-format 97` 要求每个来源及最终元数据都覆盖主版本 97。
+
+`merge` 和 `serve` 请求都支持 `protect_paths`（字符串数组）、`protected_conflict`（默认 `warn`）和 `target_format`（正整数）。成功报告的 `guards_checked: true` 供调用方识别支持校验的版本。
+
 ## 合并语义
 
 1. 来源按 `priority` 升序叠层（小的先叠），同 priority 保持请求里的数组顺序。
 2. 同名条目 CRC 与大小一致 → 去重计数；内容不同 → 按 `policy`：
    `override` 高层胜并记 conflicts、`strict` 直接失败、`first` 低层胜并记 conflicts。
-3. 各来源的 `pack.mcmeta` 丢弃，按 supported_formats / pack_format 的闭区间交集重建：
+3. 各来源的 `pack.mcmeta` 丢弃，按 min_format 与 max_format / supported_formats / pack_format 的闭区间交集重建：
    交集为空失败；`format > 0` 覆盖 pack_format，否则取交集最大值；输出 supported_formats 为 `[min,max]`。
 4. `json_merge` 为真时：`assets/*/lang/*.json`、`assets/*/sounds.json` 深层合并（高层覆盖同键）；
    `assets/*/font/*.json`、`assets/*/atlases/*.json` 的数组按高层在前拼接并按序列化去重；
    其余 JSON 与普通文件一样按路径覆盖。
 5. `pack.png` 固定取最高层（不算冲突，不受 policy 影响）。
 
-没有 `pack.mcmeta` 的来源视为“不提供格式约束”，照常参与合并且条目进入结果；
+未指定目标时，没有 `pack.mcmeta` 的来源视为“不提供格式约束”，照常参与合并且条目进入结果；
 只有全部来源都没有 `pack.mcmeta` 且请求的 `format` 为 0 时才失败（请求 `format > 0` 时以它为准）。
 
 ## 安全闸与确定性

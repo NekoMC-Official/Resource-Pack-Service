@@ -72,6 +72,22 @@ pub fn check_target(meta: &Value, id: &str, target: i64) -> Result<()> {
             (Some(low), Some(high)) if low > 0 && low <= high => {}
             _ => return err(format!("{id} pack.mcmeta min_format/max_format 无效")),
         }
+    } else if let Some(supported) = pack.get("supported_formats") {
+        let valid = match supported {
+            Value::Number(n) => n.is_u64(),
+            Value::Array(items) => {
+                matches!(&items[..], [a, b] if a.is_u64() && b.is_u64() && a.as_u64() <= b.as_u64())
+            }
+            Value::Object(_) => {
+                matches!((supported["min_inclusive"].as_u64(), supported["max_inclusive"].as_u64()), (Some(a), Some(b)) if a <= b)
+            }
+            _ => false,
+        };
+        if !valid {
+            return err(format!(
+                "{id} pack.mcmeta supported_formats 无效：{supported}"
+            ));
+        }
     }
     let (low, high) = interval(meta, id)?;
     if !(low..=high).contains(&target) {

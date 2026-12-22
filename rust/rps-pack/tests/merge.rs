@@ -1052,7 +1052,13 @@ fn multilayer() -> (Request, serde_json::Value) {
             let path = dir.join(id);
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(file["bytes"], bytes.len());
-            assert_eq!(file["sha1"], Sha1::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>());
+            assert_eq!(
+                file["sha1"],
+                Sha1::digest(bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
             source(id, &path, file["priority"].as_i64().unwrap())
         })
         .collect();
@@ -1162,4 +1168,45 @@ fn protected_nested_models_and_supported_formats() {
         .unwrap_err()
         .to_string();
     assert!(error.contains(path));
+}
+
+#[test]
+fn cli_repeated_paths_and_target_reject_invalid_layers() {
+    let dir = work("cli-guards");
+    let request = dir.join("input.json");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multilayer");
+    for (extra, reason) in [
+        (
+            "layer-path-conflict.zip",
+            "assets/overlay_sample/items/preset_a.json",
+        ),
+        ("layer-bad-mcmeta.zip", "15..15"),
+    ] {
+        let input = serde_json::json!({"sources":[
+            {"id":"base","path":fixtures.join("layer-overlay-base.zip")},
+            {"id":"extra","path":fixtures.join(extra)}
+        ]});
+        std::fs::write(&request, input.to_string()).unwrap();
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_rps-pack"))
+            .args(["merge", "--request"])
+            .arg(&request)
+            .args(["--output"])
+            .arg(dir.join("out.zip"))
+            .args([
+                "--protect-path",
+                "assets/*/models/*.json",
+                "--protect-path",
+                "assets/*/items/*.json",
+                "--protected-conflict",
+                "error",
+                "--target-format",
+                "97",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(2));
+        let result: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("extra") && error.contains(reason), "{error}");
+    }
 }
