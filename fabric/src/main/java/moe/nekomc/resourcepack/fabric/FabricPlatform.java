@@ -569,7 +569,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
 
     /** 若干 tick 后回主线程执行。 */
     public void runOnServerLater(Runnable task, int ticks) {
-        scheduler.runAsyncTimer(Math.max(1, ticks) * 50L, 0L, () -> runOnServer(task));
+        scheduler.runOnServerLater(task, ticks);
     }
 
     public ServerPlayer player(UUID id) {

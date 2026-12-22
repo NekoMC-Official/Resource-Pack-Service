@@ -22,6 +22,7 @@ public final class PackReceipts {
         private final String sha1;
         private volatile boolean awaiting = true;
         private volatile Request queued;
+        private volatile int ambiguousTerminals;
 
         private Attempt(Object connection, PackTarget publication, String sha1) {
             this.connection = connection;
@@ -69,10 +70,15 @@ public final class PackReceipts {
         Request request = waiting.queued;
         if (attempts.get(id) != waiting || request == null) return;
         waiting.queued = null;
+        if (!request.route.valid.getAsBoolean()) return;
         waiting.awaiting = false;
         if (request.route.reconnect != null) {
             request.route.reconnect.run();
         } else {
+            // 旧包尚未结束，同一 UUID 的终态可能乱序到达，不能按先后猜测归属。
+            if (request.next != null) {
+                request.next.ambiguousTerminals = Math.max(1, waiting.ambiguousTerminals) + 1;
+            }
             dispatch(id, waiting, request);
         }
     }
@@ -81,6 +87,12 @@ public final class PackReceipts {
         Attempt attempt = attempts.get(id);
         if (attempt == null || attempt.connection != connection || !attempt.awaiting) return null;
         Request queued = attempt.queued;
+        boolean ambiguous = attempt.ambiguousTerminals > 0;
+        if (ambiguous) {
+            if (status == PackStatus.PENDING) return null;
+            attempt.ambiguousTerminals--;
+            if (attempt.ambiguousTerminals > 0) return null;
+        }
         if (status != PackStatus.PENDING) {
             attempt.awaiting = false;
             if (queued != null) {
@@ -89,7 +101,7 @@ public final class PackReceipts {
                 return null;
             }
         }
-        return queued == null && status != null && attempt.publication == publication ? attempt : null;
+        return !ambiguous && queued == null && status != null && attempt.publication == publication ? attempt : null;
     }
 
     public static boolean mustDisconnect(boolean required, PackStatus status) {

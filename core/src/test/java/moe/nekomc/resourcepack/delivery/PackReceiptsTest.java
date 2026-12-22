@@ -82,8 +82,68 @@ class PackReceiptsTest {
         timers.getFirst().run();
         assertEquals(List.of("A", "pop", "B"), packets);
         assertNull(receipts.receive(player, connection, a, PackStatus.FAILED));
+        assertEquals(List.of("A", "pop", "B"), packets);
+        assertNull(receipts.receive(player, connection, a, PackStatus.LOADED));
         assertEquals(List.of("A", "pop", "B", "pop", "A"), packets);
         assertEquals("A", receipts.receive(player, connection, a, PackStatus.LOADED).sha1());
+    }
+
+    @Test
+    void optionalTimeoutCannotAttributeEitherTerminalToTheReplacement() {
+        for (var late : List.of(PackStatus.LOADED, PackStatus.DECLINED, PackStatus.FAILED)) {
+            for (boolean oldFirst : List.of(true, false)) {
+                receipts.quit(player);
+                packets.clear();
+                timers.clear();
+                send(a, false);
+                send(b, false);
+                timers.getFirst().run();
+                assertEquals(List.of("A", "pop", "B"), packets);
+                assertNull(receipts.receive(player, connection, b, PackStatus.PENDING));
+                assertNull(receipts.receive(player, connection, b, oldFirst ? late : PackStatus.LOADED));
+                assertNull(receipts.receive(player, connection, b, oldFirst ? PackStatus.LOADED : late));
+                send(b, false);
+                assertEquals("B", receipts.receive(player, connection, b, PackStatus.LOADED).sha1());
+            }
+        }
+    }
+
+    @Test
+    void reconnectClearsUnresolvedOptionalTimeout() {
+        send(a, false);
+        send(b, false);
+        timers.getFirst().run();
+        assertNull(receipts.receive(player, connection, b, PackStatus.LOADED));
+        receipts.quit(player);
+        Object fresh = new Object();
+        receipts.send(player, fresh, b, "B", route(false), () -> packets.add("B"));
+        assertNull(receipts.receive(player, connection, b, PackStatus.FAILED));
+        assertEquals("B", receipts.receive(player, fresh, b, PackStatus.LOADED).sha1());
+    }
+
+    @Test
+    void silentPublicationInvalidatesQueuedTimeoutWithoutPopOrDisconnect() {
+        for (boolean required : List.of(true, false)) {
+            receipts.quit(player);
+            timers.clear();
+            packets.clear();
+            var valid = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var route = new PackReceipts.Route(valid::get, () -> packets.add("pop"), timers::add,
+                    required ? () -> packets.add("disconnect") : null);
+            send(a, required);
+            receipts.send(player, connection, b, "B", route, () -> packets.add("B"));
+            assertTrue(receipts.sent(player, connection, b));
+            valid.set(false);
+            timers.getFirst().run();
+            assertFalse(receipts.sent(player, connection, b));
+            assertEquals(List.of("A"), packets);
+            var c = new PackTarget("c", "C");
+            send(c, required);
+            assertEquals(2, timers.size());
+            assertNull(receipts.receive(player, connection, c, PackStatus.DECLINED));
+            assertEquals(List.of("A", "pop", "C"), packets);
+            assertEquals("C", receipts.receive(player, connection, c, PackStatus.LOADED).sha1());
+        }
     }
 
     @Test
