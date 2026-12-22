@@ -125,7 +125,11 @@ jobs:
 
       - name: Build plugin
         if: steps.plan.outputs.should_release == 'true'
-        run: ./gradlew build -Pversion="${{ steps.version.outputs.version }}"
+        env:
+          RPS_PACK_BIN: ${{ github.workspace }}/rust/rps-pack/target/release/rps-pack
+        run: |
+          test -x "$RPS_PACK_BIN"
+          ./gradlew build --no-build-cache -Pversion="${{ steps.version.outputs.version }}"
 
       - name: Bundle approved packs
         id: bundle

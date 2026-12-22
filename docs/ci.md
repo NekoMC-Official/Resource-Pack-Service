@@ -6,7 +6,7 @@
 
 - 触发：推送到 `main`、任意 Pull Request、手动 `workflow_dispatch`。
 - 环境：`ubuntu-latest` + Python 3.12 + Zulu JDK 26 + Rust stable。
-- 步骤：`python -m unittest discover -s tools`（绑定选择与变体规则）→ `cargo test` → `cargo build --release` → `./gradlew build`（一次构建 Paper 与 Fabric 两个模块；`RPS_PACK_BIN` 只给单元测试定位真实二进制，构建脚本不读它）→ `cargo check --target x86_64-pc-windows-msvc`（Windows 目标编译）→ 断言两个 jar 里都有 `rps-pack/bin/rps-pack*`（缺失即失败）→ `python3 tools/check_jar_size.py`（体积守卫：Paper ≤ 2,750,000 B、Fabric ≤ 2,900,000 B，超限 exit 1）→ 上传两个产物：`resource-pack-service-<版本>.jar`（Paper/Folia）与 `resource-pack-service-fabric-<版本>.jar`（Fabric 服务端）。默认版本 `0.1.0`，工作流内可用 `-Pversion=` 覆盖。
+- 步骤：`python -m unittest discover -s tools`（绑定选择与变体规则）→ `cargo test` → `cargo build --release` → `./gradlew build`（一次构建 Paper 与 Fabric 两个模块；`RPS_PACK_BIN` 只给单元测试定位真实二进制，构建脚本不读它）→ `cargo check --target x86_64-pc-windows-msvc`（Windows 目标编译）→ 断言两个 jar 里都有 `rps-pack/bin/rps-pack*`（缺失即失败）→ `python3 tools/check_jar_size.py`（体积守卫：Paper ≤ 3,000,000 B、Fabric ≤ 3,150,000 B，超限 exit 1）→ 上传两个产物：`resource-pack-service-<版本>.jar`（Paper/Folia）与 `resource-pack-service-fabric-<版本>.jar`（Fabric 服务端）。默认版本 `0.1.0`，工作流内可用 `-Pversion=` 覆盖。
 - 构建机是 Linux，所以产物里的内置合并器是 **linux-x86_64**，可直接部署到 Linux 服务端。
 
 ## Release（`release.yml`）
@@ -75,6 +75,7 @@ git push origin v0.1.0
 ## Auto Release（`auto-release.yml`）
 
 - 触发：`main` 上改动 `packs/**`、`core/**`、`paper/**`、`fabric/**`、`rust/**`、`build.gradle.kts`、`settings.gradle.kts`、`tools/packs.py` 或 `auto-release.yml` 自身；也可手动触发。
+- 构建插件时通过 `RPS_PACK_BIN` 指定刚编译的 Linux 合并器，确认可执行后运行 Gradle 构建和集成测试。
 - 发行计划：`tools/packs.py plan` 以最近 `v*` 标签为基线，用 `git cat-file` 判断包在上个版本是否已存在，用 `git diff` 判断 `core`、`paper`、`fabric`、`rust`、构建脚本等代码路径是否有变更。
 - 新包闸门：新增的 `release: auto` 包不会自动批准；维护者必须手动触发工作流，并在 `force_packs` 输入里点名一次。只新增包、没有代码变更时 `should_release=false`，后续构建与发布步骤全部跳过，不会创建版本。
 - 打包：只把 `approved-packs.txt` 里的包传给 `packs.py bundle --only`；未批准、未点名的包不会进入 `community-packs.zip`。如果批准集合的绑定关系不完整（例如 addon 缺同插件 official），工作流直接失败。

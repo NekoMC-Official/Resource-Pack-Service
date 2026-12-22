@@ -38,10 +38,14 @@ class RustPackMergerTest {
         return Files.isRegularFile(windows) ? windows : unix;
     }
 
-    private static RustPackMerger merger() {
+    private static Path requireBinary() {
         Path binary = binary();
         Assumptions.assumeTrue(Files.isRegularFile(binary), "缺少 rps-pack 可执行文件，跳过");
-        return new RustPackMerger(binary, Path.of(".").toAbsolutePath(), 60_000, "override", true, "off", "");
+        return binary;
+    }
+
+    private static RustPackMerger merger() {
+        return new RustPackMerger(requireBinary(), Path.of(".").toAbsolutePath(), 60_000, "override", true, "off", "");
     }
 
     @Test
@@ -52,6 +56,7 @@ class RustPackMergerTest {
 
     @Test
     void sharedMultilayerFixtures(@TempDir Path dir) throws IOException {
+        Path binary = requireBinary();
         Path root = Path.of("../rust/rps-pack/tests/fixtures/multilayer");
         var manifest = JsonParser.parseString(Files.readString(root.resolve("MANIFEST.json"))).getAsJsonObject();
         var expected = manifest.getAsJsonObject("expected_merge");
@@ -65,7 +70,7 @@ class RustPackMergerTest {
             sources.add(new ZipSource(id, true, path, "", layer.get("priority").getAsInt(), List.of()));
         }
         var guards = new MergeGuards(List.of("assets/*/items/*.json"), "error", 97);
-        var merger = new RustPackMerger(binary(), Path.of(".").toAbsolutePath(), 60000, "override", true, "off", "", guards);
+        var merger = new RustPackMerger(binary, Path.of(".").toAbsolutePath(), 60_000, "override", true, "off", "", guards);
         Path out = dir.resolve("layers.zip");
         var result = merger.merge(sources.subList(0, 3), 0, "layers", out);
         assertEquals(0, result.conflictSummary().total());
@@ -220,10 +225,8 @@ class RustPackMergerTest {
 
     @Test
     void protectedOutputStaysReadableAndHidesLocalNames(@TempDir Path dir) throws IOException {
-        Path binary = binary();
-        Assumptions.assumeTrue(Files.isRegularFile(binary), "缺少 rps-pack 可执行文件，跳过");
         RustPackMerger merger = new RustPackMerger(
-                binary, Path.of(".").toAbsolutePath(), 60_000, "override", true, "light", "test-salt");
+                requireBinary(), Path.of(".").toAbsolutePath(), 60_000, "override", true, "light", "test-salt");
         Path source = zip(dir.resolve("source.zip"), Map.of(
                 "pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"plain\"}}",
                 "assets/demo/only.txt", "payload"));

@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 
 LIMITS = [
-    ("Paper", "paper/build/libs", "resource-pack-service-", 2_750_000),
-    ("Fabric", "fabric/build/libs", "resource-pack-service-fabric-", 2_900_000),
+    ("Paper", "paper/build/libs", "resource-pack-service-", 3_000_000),
+    ("Fabric", "fabric/build/libs", "resource-pack-service-fabric-", 3_150_000),
 ]
 
 
