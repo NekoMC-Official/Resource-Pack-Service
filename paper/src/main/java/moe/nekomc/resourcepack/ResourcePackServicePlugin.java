@@ -25,6 +25,7 @@ import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackPusher;
+import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.pack.ChannelManager;
 import moe.nekomc.resourcepack.pack.PackHost;
 import moe.nekomc.resourcepack.pack.PackPublisher;
@@ -53,9 +54,7 @@ import org.bukkit.plugin.java.JavaPlugin;
  */
 public final class ResourcePackServicePlugin extends JavaPlugin implements PackHost, CommandHost {
 
-    private volatile RpsConfig config;
     private final ChannelManager channels = new ChannelManager(this);
-    private volatile PackPublisher publisher;
     private CommunityBindingListener communityListener;
     private volatile CommunityUpdater communityUpdater;
     private volatile ScheduledTask communityTask;
@@ -106,12 +105,13 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
         channels.reload(plan, EngineConfig.load(source, dataFolder()), (runtime, http) -> new PackPusher(this, runtime, http), uuid -> {
             for (Player player : getServer().getOnlinePlayers()) {
                 player.getScheduler().execute(this, () -> {
-                    if (player.isOnline() && !channels.owns(uuid)) player.removeResourcePack(uuid);
+                    if (!player.isOnline()) return;
+                    channels.withdrawRetired(uuid, player.getUniqueId(), player, new PackReceipts.Route(
+                            player::isOnline, () -> player.removeResourcePack(uuid),
+                            task -> player.getScheduler().execute(this, task, null, PackReceipts.TIMEOUT_TICKS), null));
                 }, null, 1L);
             }
         });
-        config = channels.primary().config();
-        publisher = channels.primary().getPublisher();
         for (var runtime : channels.all()) {
             var listener = (PackPusher) runtime.delivery();
             listener.listen();
@@ -141,11 +141,10 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
      * @param rebuild 设置完来源后是否立刻重建；reload 传 false，等配置全部就位后统一构建
      */
     public void refreshCommunity(boolean rebuild) {
-        PackPublisher current = publisher;
-        RpsConfig snapshot = config;
-        if (current == null || snapshot == null) {
-            return;
-        }
+        var runtime = channels.primaryOrNull();
+        if (runtime == null) return;
+        PackPublisher current = runtime.getPublisher();
+        RpsConfig snapshot = runtime.config();
         if (!snapshot.communityEnabled()) {
             // 社区关闭时清空来源，避免上一轮的社区包继续参与合成。
             boolean changed = current.setCommunitySources(List.of());
@@ -191,11 +190,10 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     /** 传入刚启停的插件，避免事件时刻 isEnabled 尚未翻转导致绑定判断滞后一轮。 */
     public void refreshCommunityOffThread(String changedPlugin, boolean removed) {
-        PackPublisher current = publisher;
-        RpsConfig snapshot = config;
-        if (current == null || snapshot == null) {
-            return;
-        }
+        var runtime = channels.primaryOrNull();
+        if (runtime == null) return;
+        PackPublisher current = runtime.getPublisher();
+        RpsConfig snapshot = runtime.config();
         if (!snapshot.communityEnabled()) {
             getServer().getGlobalRegionScheduler().run(this, task -> refreshCommunity(false));
             return;
@@ -218,7 +216,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
                 return;
             }
             getServer().getGlobalRegionScheduler().run(this, applied -> {
-                if (publisher != current || config != snapshot) {
+                if (channels.primaryOrNull() != runtime) {
                     return;
                 }
                 boolean changed = current.setCommunitySources(sources);
@@ -270,7 +268,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     }
 
     public Path communityDirectory() {
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         return snapshot == null ? getDataFolder().toPath().resolve("community") : snapshot.communityDir();
     }
 
@@ -292,7 +290,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     /** 启动远程索引轮询；默认关闭，配置打开才会发起网络请求。 */
     private void startRemote() {
         stopRemote();
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         if (snapshot == null || !snapshot.communityRemoteEnabled()) {
             return;
         }
@@ -380,7 +378,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     /** 远程索引状态，给 /rps community 显示。 */
     public String communityRemoteStatus() {
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         if (snapshot == null || !snapshot.communityRemoteEnabled()) {
             return "未启用";
         }
@@ -421,7 +419,8 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     }
 
     public RpsConfig config() {
-        return config;
+        var runtime = channels.primaryOrNull();
+        return runtime == null ? null : runtime.config();
     }
 
     @Override
@@ -451,7 +450,8 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     }
 
     public PackPublisher publisher() {
-        return publisher;
+        var runtime = channels.primaryOrNull();
+        return runtime == null ? null : runtime.getPublisher();
     }
 
     public PackPusher delivery() {

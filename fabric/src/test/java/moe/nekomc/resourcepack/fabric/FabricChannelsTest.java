@@ -15,7 +15,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
+import moe.nekomc.resourcepack.command.CommandSenderRef;
+import moe.nekomc.resourcepack.command.RpsCommand;
 import moe.nekomc.resourcepack.api.BuildResult;
 import moe.nekomc.resourcepack.api.PackChannel;
 import moe.nekomc.resourcepack.api.PackStatus;
@@ -256,11 +259,198 @@ class FabricChannelsTest {
     void joiningBeforeFirstBuildStillQueuesOnlyConnectedPlayers() throws Exception {
         var service = load("channels: {a: {push-mode: none}}\nreconcile: {managed-channels: [a]}");
         UUID left = UUID.randomUUID();
-        platform.channels().join(left, ignored -> fail());
+        var removed = new ArrayList<UUID>();
+        platform.channels().join(left, removed::add);
         platform.onQuit(left);
-        platform.channels().join(UUID.randomUUID(), ignored -> fail());
+        platform.channels().join(UUID.randomUUID(), removed::add);
+        var uuid = service.channel("a").packUuid();
+        assertEquals(List.of(uuid, uuid), removed);
         change(service.channel("a"), true);
         assertEquals(1, runtime("a").getPublisher().fanout().stats().getQueued());
+    }
+
+    @Test
+    void managedJoinWithdrawsBeforeFailureAndWaitsForRecovery() throws Exception {
+        var channel = load("channels: {a: {push-mode: none}}\nreconcile: {managed-channels: [a]}").channel("a");
+        var removed = new ArrayList<UUID>();
+        platform.channels().join(UUID.randomUUID(), removed::add);
+        assertEquals(List.of(channel.packUuid()), removed);
+        var bad = ZipSource.of("same", LAYER.resolveSibling("layer-bad-mcmeta.zip"), 1);
+        var future = channel.batchAndRebuildAsync(List.of(bad), Set.of(), false);
+        platform.tick();
+        var failed = future.get(10, TimeUnit.SECONDS);
+        assertFalse(failed.ok());
+        assertTrue(failed.error().contains("pack.mcmeta"), failed.error());
+        platform.channels().join(UUID.randomUUID(), removed::add);
+        assertEquals(List.of(channel.packUuid(), channel.packUuid()), removed);
+        change(channel, true);
+        assertEquals(2, runtime("a").getPublisher().fanout().stats().getQueued());
+    }
+
+    @Test
+    void managedJoinWithdrawsBeforeFirstEmptyBuild() throws Exception {
+        var channel = load("channels: {a: {}}\nreconcile: {managed-channels: [a]}").channel("a");
+        var removed = new ArrayList<UUID>();
+        platform.channels().join(UUID.randomUUID(), removed::add);
+        assertEquals(List.of(channel.packUuid()), removed);
+        var future = channel.rebuildAsync(false);
+        platform.tick();
+        assertTrue(future.get(10, TimeUnit.SECONDS).empty());
+        assertNull(runtime("a").getPublisher().fanoutOrNull());
+    }
+
+    private void reloadChannels(Map<String, ?> channels, Consumer<UUID> retire) {
+        var source = new FabricConfigSource(Map.of("channels", channels, "watch", Map.of("enabled", false),
+                "delivery", Map.of("http", Map.of("port", 0, "bind", "localhost"))));
+        platform.channels().reload(RpsConfig.loadChannels(source, dir, null), platform.engineConfig(),
+                (runtime, http) -> new FabricPackDelivery(platform, runtime, http), retire);
+    }
+
+    @Test
+    void disabledThenReenabledUuidKeepsUnresolvedTerminals() throws Exception {
+        load("channels: {a: {}}");
+        var receipts = runtime("a").getReceipts();
+        var player = UUID.randomUUID();
+        var connection = new Object();
+        var old = new PackTarget("old", "a");
+        var next = new PackTarget("new", "b");
+        var timers = new ArrayList<Runnable>();
+        var events = new ArrayList<String>();
+        var route = new PackReceipts.Route(() -> true, () -> events.add("pop"), timers::add, null);
+        receipts.send(player, connection, old, "a", route, () -> events.add("a"));
+        reloadChannels(Map.of(), id -> platform.channels().withdrawRetired(id, player, connection, route));
+        assertEquals(List.of("a"), events);
+        timers.getFirst().run();
+        assertEquals(List.of("a", "pop"), events);
+        load("channels: {a: {}}");
+        assertSame(receipts, runtime("a").getReceipts());
+        receipts.send(player, connection, next, "b", route, () -> events.add("b"));
+        assertEquals(List.of("a", "pop", "b"), events);
+        assertNull(receipts.receive(player, connection, next, PackStatus.DECLINED));
+        assertNull(receipts.receive(player, connection, next, PackStatus.LOADED));
+    }
+
+    @Test
+    void renameWithdrawsThroughReceiptsAndDoesNotCancelQueuedReplacement() throws Exception {
+        var uuid = load("channels: {a: {}}").channel("a").packUuid();
+        var receipts = runtime("a").getReceipts();
+        var connection = new Object();
+        var player = UUID.randomUUID();
+        var timers = new ArrayList<Runnable>();
+        var events = new ArrayList<String>();
+        var route = new PackReceipts.Route(() -> true, () -> events.add("pop"), timers::add, () -> fail("kick"));
+        receipts.send(player, connection, new PackTarget("old", "a"), "a", route, () -> events.add("a"));
+        reloadChannels(Map.of("b", Map.of("uuid", uuid.toString())), id ->
+                platform.channels().withdrawRetired(id, player, connection, route));
+        assertEquals(1, timers.size());
+        assertEquals(List.of("a"), events);
+        assertSame(receipts, runtime("b").getReceipts());
+        var next = runtime("b").delivery().current();
+        receipts.send(player, connection, next, "b", route, () -> events.add("b"));
+        platform.channels().withdrawRetired(uuid, player, connection, route);
+        assertNull(receipts.receive(player, connection, next, PackStatus.FAILED));
+        assertEquals(List.of("a", "pop", "b"), events);
+        timers.getFirst().run();
+        assertEquals("b", receipts.receive(player, connection, next, PackStatus.LOADED).sha1());
+    }
+
+    @Test
+    void retiredUuidConsumesLateTerminalAndQuitClearsPendingReconnect() throws Exception {
+        var uuid = load("channels: {a: {}}").channel("a").packUuid();
+        var receipts = runtime("a").getReceipts();
+        var player = UUID.randomUUID();
+        var connection = new Object();
+        var target = new PackTarget("old", "a");
+        var events = new ArrayList<String>();
+        var route = new PackReceipts.Route(() -> true, () -> events.add("pop"), task -> {}, null);
+        var left = UUID.randomUUID();
+        var timers = new ArrayList<Runnable>();
+        var pending = new PackReceipts.Route(() -> true, () -> fail("quit"), timers::add, null);
+        receipts.send(player, connection, target, "a", route, () -> {});
+        receipts.send(left, connection, target, "a", pending, () -> {});
+        reloadChannels(Map.of(), id -> {
+            platform.channels().withdrawRetired(id, player, connection, route);
+            platform.channels().withdrawRetired(id, left, connection, pending);
+        });
+        platform.channels().receiveRetired(uuid, player, connection, PackStatus.LOADED);
+        assertEquals(List.of("pop"), events);
+        platform.onQuit(left);
+        timers.getFirst().run();
+        receipts.send(left, connection, target, "b", pending, () -> events.add("b"));
+        assertEquals(List.of("pop", "b"), events);
+    }
+
+    @Test
+    void retirementCallbackFailureDoesNotInterruptActivation() throws Exception {
+        load("channels: {a: {}, b: {}}");
+        var retired = new ArrayList<UUID>();
+        reloadChannels(Map.of(), id -> {
+            retired.add(id);
+            throw new IllegalStateException("disconnected");
+        });
+        assertEquals(2, retired.size());
+        assertSame(platform.channels().primary().config(), platform.config());
+        assertSame(platform.channels().primary().getPublisher(), platform.publisher());
+        assertEquals(Set.of("default"), platform.channels().service().channelIds());
+    }
+
+    @Test
+    void startupFailureAllowsStatusAndReload() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> load("channels: ["));
+        var messages = new ArrayList<String>();
+        var sender = new CommandSenderRef() {
+            public String getName() { return "console"; }
+            public UUID getPlayerId() { return null; }
+            public boolean hasPermission(String permission) { return true; }
+            public void sendMessage(String message) { messages.add(message); }
+        };
+        var command = new RpsCommand(platform);
+        for (var sub : List.of("status", "list", "check", "build", "community")) {
+            command.execute(sender, List.of(sub));
+            assertTrue(messages.getLast().contains("/rps reload"));
+        }
+        Files.writeString(dir.resolve("config.yml"), "delivery: {http: {port: 0}}\ncommunity: {enabled: false}\nwatch: {enabled: false}");
+        command.execute(sender, List.of("reload"));
+        assertEquals(Set.of("default"), platform.service().channelIds());
+    }
+
+    @Test
+    void occupiedHttpPortPreservesPreviousRuntimeAndDownload() throws Exception {
+        var result = change(load("channels: {a: {}}"), true);
+        var previous = platform.channels().primary();
+        try (var occupied = new java.net.ServerSocket(0)) {
+            Files.writeString(dir.resolve("config.yml"), "delivery: {http: {bind: localhost, port: "
+                    + occupied.getLocalPort() + "}}");
+            var failure = assertThrows(IllegalArgumentException.class, platform::reload);
+            assertTrue(failure.getMessage().contains("HTTP"));
+            assertSame(previous, platform.channels().primary());
+            assertSame(previous.config(), platform.config());
+            assertSame(previous.getPublisher(), platform.publisher());
+            assertTrue(previous.getPublisher().isActive());
+            download(result, 200);
+        }
+    }
+
+    @Test
+    void changingEarlyServingRecreatesHttpEndpoint() throws Exception {
+        load("startup: {serve-before-ready: false}");
+        var file = platform.config().outputDir().resolve("merged.zip");
+        Files.createDirectories(file.getParent());
+        Files.copy(LAYER, file);
+        download(platform.delivery().baseUrl(), "", 503);
+        load("startup: {serve-before-ready: true}");
+        download(platform.delivery().baseUrl(), Hashing.sha1Hex(file), 200);
+    }
+
+    @Test
+    void extraChannelCleansOnlyOwnedStagingFiles() throws Exception {
+        var channel = load("channels: {a: {}}").channel("a");
+        var staging = Files.createDirectories(dir.resolve("channels/a/.rps-staging"));
+        var stale = Files.createFile(staging.resolve("rps-state-123.tmp"));
+        var foreign = Files.createFile(staging.resolve("keep.txt"));
+        change(channel, true);
+        assertFalse(Files.exists(stale));
+        assertTrue(Files.exists(foreign));
     }
 
     @Test

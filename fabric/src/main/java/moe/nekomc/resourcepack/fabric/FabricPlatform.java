@@ -21,6 +21,7 @@ import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
+import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.pack.ChannelManager;
 import moe.nekomc.resourcepack.pack.CommunityUpdater;
 import moe.nekomc.resourcepack.api.ResourcePackService;
@@ -52,9 +53,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
     private final TickScheduler scheduler;
 
     private volatile MinecraftServer server;
-    private volatile RpsConfig config;
     private final ChannelManager channels = new ChannelManager(this);
-    private volatile PackPublisher publisher;
     private volatile CommunityUpdater communityUpdater;
     private volatile Scheduler.Cancellable remoteTask;
     private volatile String communityRemoteMessage = "";
@@ -97,7 +96,8 @@ public final class FabricPlatform implements PackHost, CommandHost {
 
     @Override
     public RpsConfig config() {
-        return config;
+        var runtime = channels.primaryOrNull();
+        return runtime == null ? null : runtime.config();
     }
 
     @Override
@@ -112,7 +112,8 @@ public final class FabricPlatform implements PackHost, CommandHost {
 
     @Override
     public PackDelivery delivery() {
-        return config == null ? null : channels.primary().delivery();
+        var runtime = channels.primaryOrNull();
+        return runtime == null ? null : runtime.delivery();
     }
 
     @Override
@@ -147,7 +148,8 @@ public final class FabricPlatform implements PackHost, CommandHost {
 
     @Override
     public PackPublisher publisher() {
-        return publisher;
+        var runtime = channels.primaryOrNull();
+        return runtime == null ? null : runtime.getPublisher();
     }
 
     @Override
@@ -164,10 +166,13 @@ public final class FabricPlatform implements PackHost, CommandHost {
         channels.reload(plan, EngineConfig.load(source, dataFolder),
                 (runtime, http) -> new FabricPackDelivery(this, runtime, http), uuid -> {
                     if (server == null) return;
-                    for (var player : server.getPlayerList().getPlayers()) pop(player, uuid);
+                    for (var player : server.getPlayerList().getPlayers()) {
+                        var connection = player.connection;
+                        channels.withdrawRetired(uuid, player.getUUID(), connection, new PackReceipts.Route(
+                                () -> player(player.getUUID()) == player && player.connection == connection,
+                                () -> pop(player, uuid), task -> runOnServerLater(task, PackReceipts.TIMEOUT_TICKS), null));
+                    }
                 });
-        config = channels.primary().config();
-        publisher = channels.primary().getPublisher();
         try {
             refreshCommunity(false);
         } catch (RuntimeException error) {
@@ -228,11 +233,10 @@ public final class FabricPlatform implements PackHost, CommandHost {
     }
 
     public void refreshCommunity(boolean rebuild) {
-        PackPublisher current = publisher;
-        RpsConfig snapshot = config;
-        if (current == null || snapshot == null) {
-            return;
-        }
+        var runtime = channels.primaryOrNull();
+        if (runtime == null) return;
+        PackPublisher current = runtime.getPublisher();
+        RpsConfig snapshot = runtime.config();
         if (!snapshot.communityEnabled()) {
             boolean changed = current.setCommunitySources(List.of());
             if (rebuild && changed) {
@@ -292,7 +296,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
 
     private void startRemote() {
         stopRemote();
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         if (snapshot == null || !snapshot.communityRemoteEnabled()) {
             return;
         }
@@ -376,7 +380,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
 
     @Override
     public String communityRemoteStatus() {
-        RpsConfig snapshot = config;
+        RpsConfig snapshot = config();
         if (snapshot == null || !snapshot.communityRemoteEnabled()) {
             return "未启用";
         }
@@ -426,6 +430,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
     }
 
     public void onJoin(ServerPlayer player) {
+        RpsConfig config = config();
         if (config == null) return;
         UUID id = player.getUUID();
         runOnServerLater(() -> {
@@ -434,6 +439,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
     }
 
     public void onQuit(UUID playerId) {
+        channels.quit(playerId);
         for (var runtime : channels.all()) ((FabricPackDelivery) runtime.delivery()).onQuit(playerId);
     }
 
@@ -445,12 +451,13 @@ public final class FabricPlatform implements PackHost, CommandHost {
                 return;
             }
         }
+        if (player != null && action != null && player(player.getUUID()) == player) {
+            channels.receiveRetired(pushId, player.getUUID(), player.connection, FabricPackDelivery.mapStatus(action));
+        }
     }
 
     public void shutdown() {
         channels.close();
-        publisher = null;
-        config = null;
         stopRemote();
         scheduler.shutdown();
     }

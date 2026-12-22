@@ -108,10 +108,8 @@ class PackPublisher(private val plugin: PackHost) {
             fanout()?.enqueue(listOf(player), snapshot.sha1(), true)
             return true
         }
-        if (snapshot.revision() == 0L && snapshot.error().isBlank()) {
-            earlyJoins.add(player)
-            return true
-        }
+        // 等待首建补推不代表本服已有可用包，受管 UUID 仍须先撤回。
+        if (snapshot.revision() == 0L) earlyJoins.add(player)
         false
     }
 
@@ -262,7 +260,10 @@ class PackPublisher(private val plugin: PackHost) {
         Files.createDirectories(output)
         if (!cleaned) {
             PublicationStaging.clean(output)
-            PublicationStaging.clean(plugin.dataFolder())
+            if (plugin is ChannelRuntime && channel.id() != "default") {
+                PublicationStaging.clean(plugin.folder)
+                PublicationStaging.clean(reportDir(output))
+            } else PublicationStaging.clean(plugin.dataFolder())
             cleaned = true
         }
         val sources = (plugin.registry().ordered() + community.get()).filter { it.enabled() }

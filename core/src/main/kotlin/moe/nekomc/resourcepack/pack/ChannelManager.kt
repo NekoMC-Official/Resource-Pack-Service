@@ -2,6 +2,7 @@ package moe.nekomc.resourcepack.pack
 
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.function.BiFunction
 import java.util.function.Consumer
 import moe.nekomc.resourcepack.api.PackStatus
@@ -25,7 +26,7 @@ class ChannelRuntime internal constructor(
     manager: ChannelManager
 ) : PackHost by platform, AutoCloseable {
     val channel = settings.channel
-    val receipts: PackReceipts = previous?.takeIf { it.channel == channel }?.receipts ?: PackReceipts()
+    val receipts = manager.receipts(channel.uuid())
     private val sources: SourceRegistry = previous?.registry() ?: SourceRegistry()
     val folder = if (channel.id() == "default") platform.dataFolder()
         else platform.dataFolder().resolve("channels").resolve(channel.id())
@@ -84,9 +85,28 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
 
     internal fun services(): Map<String, RegisteredSources> = active.channels.mapValues { it.value.binding.service }
     fun service(): RegisteredSources = primary().binding.service
-    fun primary() = active.channels.getValue("default")
+    fun primaryOrNull() = active.channels["default"]
+    fun primary() = checkNotNull(primaryOrNull()) { "资源包服务尚未就绪" }
     fun all(): Collection<ChannelRuntime> = java.util.Collections.unmodifiableCollection(active.channels.values)
-    fun owns(uuid: UUID) = all().any { it.channel.uuid() == uuid }
+    // 协议只标识 UUID，即使通道下线或改名，旧连接仍可能返回终态。
+    private val receiptsByUuid = ConcurrentHashMap<UUID, PackReceipts>()
+    internal fun receipts(uuid: UUID) = receiptsByUuid.computeIfAbsent(uuid) { PackReceipts() }
+
+    fun quit(player: UUID) = receiptsByUuid.values.forEach { it.quit(player) }
+
+    fun receiveRetired(uuid: UUID, player: UUID, connection: Any, status: PackStatus?) {
+        if (all().none { it.channel.uuid() == uuid }) {
+            receiptsByUuid[uuid]?.receive(player, connection, null, status)
+        }
+    }
+
+    fun withdrawRetired(uuid: UUID, player: UUID, connection: Any, route: PackReceipts.Route) {
+        val receipts = receiptsByUuid[uuid] ?: return
+        // 实体线程执行时，新归属可能已排队或发出替换请求，不能再覆盖它。
+        val owner = all().find { it.channel.uuid() == uuid }
+        if (owner != null && receipts.sent(player, connection, owner.delivery().current())) return
+        receipts.withdraw(player, connection, route)
+    }
 
     @Synchronized
     fun join(player: UUID, pop: Consumer<UUID>) {
@@ -105,7 +125,7 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
         val config = plan.active.getValue("default")
         val previous = old["default"]?.config()
         val server = if (!config.deliveryHttpEnabled()) null
-            else if (previous != null && sameEndpoint(previous, config)) http
+            else if (previous != null && http?.running() == true && sameEndpoint(previous, config)) http
             else PackHttpServer(config.outputDir().resolve("merged.zip"), config.deliveryHttpBind(),
                 config.deliveryHttpPort(), config.deliveryHttpPath(), config.deliveryHttpMaxConcurrent(),
                 config.deliveryHttpEgressKbps() * 1024L, config.serveBeforeReady())
@@ -124,7 +144,12 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
             try {
                 server.start()
             } catch (error: IOException) {
-                if (rebind) http?.start()
+                if (rebind) try {
+                    http?.start()
+                } catch (restore: IOException) {
+                    error.addSuppressed(restore)
+                    throw IllegalArgumentException("HTTP 出口启动失败：${error.message}，旧出口恢复失败：${restore.message}", error)
+                }
                 throw IllegalArgumentException("HTTP 出口启动失败：" + error.message, error)
             }
         }
@@ -141,8 +166,13 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
             runtime.activate()
         }
         active = Active(next, plan.managed)
-        for (runtime in old.values) {
-            if (!owns(runtime.channel.uuid())) retire.accept(runtime.channel.uuid())
+        for ((id, runtime) in old) {
+            if (runtime.channel == next[id]?.channel) continue
+            try {
+                retire.accept(runtime.channel.uuid())
+            } catch (error: RuntimeException) {
+                platform.logger().warning("通道 $id 已下线，撤包失败：" + error.message)
+            }
         }
     }
 
@@ -150,7 +180,7 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
         a.deliveryHttpEnabled() && a.deliveryHttpPort() == b.deliveryHttpPort() &&
         a.deliveryHttpBind() == b.deliveryHttpBind() && a.outputDir() == b.outputDir() &&
         a.deliveryHttpPath() == b.deliveryHttpPath() && a.deliveryHttpMaxConcurrent() == b.deliveryHttpMaxConcurrent() &&
-        a.deliveryHttpEgressKbps() == b.deliveryHttpEgressKbps()
+        a.deliveryHttpEgressKbps() == b.deliveryHttpEgressKbps() && a.serveBeforeReady() == b.serveBeforeReady()
 
     fun rebuild() = all().forEach { it.publisher.rebuild(true) }
 
@@ -158,6 +188,7 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
     override fun close() {
         all().forEach { it.close() }
         active = Active(emptyMap(), emptySet())
+        receiptsByUuid.clear()
         http?.close()
         http = null
     }

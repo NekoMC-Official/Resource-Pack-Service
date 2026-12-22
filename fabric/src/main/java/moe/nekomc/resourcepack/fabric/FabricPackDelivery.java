@@ -141,6 +141,11 @@ public final class FabricPackDelivery implements ChannelDelivery {
     }
 
     @Override
+    public PackTarget current() {
+        return publication.current();
+    }
+
+    @Override
     public Runnable prepare(String url, String sha1) {
         return publication.prepare(server, channel, url, sha1);
     }
@@ -282,7 +287,6 @@ public final class FabricPackDelivery implements ChannelDelivery {
 
     public void onQuit(UUID playerId) {
         statuses.remove(playerId);
-        receipts.quit(playerId);
         runtime.getPublisher().playerLeft(playerId);
     }
 

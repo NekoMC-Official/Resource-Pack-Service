@@ -128,6 +128,11 @@ public final class PackPusher implements Listener, ChannelDelivery {
     }
 
     @Override
+    public PackTarget current() {
+        return publication.current();
+    }
+
+    @Override
     public Runnable prepare(String url, String sha1) {
         return publication.prepare(server, channel, url, sha1);
     }
@@ -287,7 +292,7 @@ public final class PackPusher implements Listener, ChannelDelivery {
     public void onQuit(PlayerQuitEvent event) {
         UUID player = event.getPlayer().getUniqueId();
         statuses.remove(player);
-        receipts.quit(player);
+        if ("default".equals(channel.id())) plugin.channels().quit(player);
         runtime.getPublisher().playerLeft(player);
     }
 
@@ -295,7 +300,12 @@ public final class PackPusher implements Listener, ChannelDelivery {
     public void onStatus(PlayerResourcePackStatusEvent event) {
         Player player = event.getPlayer();
         PlayerResourcePackStatusEvent.Status status = event.getStatus();
-        if (!channel.uuid().equals(event.getID())) return;
+        if (!channel.uuid().equals(event.getID())) {
+            if ("default".equals(channel.id()) && player.isOnline()) {
+                plugin.channels().receiveRetired(event.getID(), player.getUniqueId(), player, mapStatus(status));
+            }
+            return;
+        }
         if (!runtime.getPublisher().isActive() || !player.isOnline()) return;
         PackStatus mapped = mapStatus(status);
         var attempt = receipts.receive(player.getUniqueId(), player, publication.current(), mapped);

@@ -47,6 +47,10 @@ class RpsCommand(private val plugin: CommandHost) {
             sender.sendMessage(PackMessages.error("你没有 rps." + sub + " 权限"))
             return true
         }
+        if (sub != "reload" && sub != "help" && plugin.publisher() == null) {
+            sender.sendMessage(PackMessages.error("服务未就绪，请检查配置后执行 /rps reload"))
+            return true
+        }
         when (sub) {
             "status" -> status(sender)
             "list" -> list(sender)
@@ -162,7 +166,7 @@ class RpsCommand(private val plugin: CommandHost) {
     private fun reload(sender: CommandSenderRef) {
         try {
             plugin.reload()
-        } catch (error: IllegalArgumentException) {
+        } catch (error: Exception) {
             sender.sendMessage(PackMessages.error("配置重载失败：" + (error.message ?: "配置参数无效")))
             return
         }
