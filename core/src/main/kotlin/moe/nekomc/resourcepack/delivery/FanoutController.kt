@@ -13,8 +13,8 @@ import moe.nekomc.resourcepack.platform.Scheduler
  * <p>它只管节奏，不管协议：真正的发包仍然走 [PackDelivery.push]，平台差异留在适配层。
  * 队列长度与在线玩家数同阶，不复制包体积；同一玩家同一摘要只排一次。</p>
  *
- * <p>线程模型：所有状态由 [lock] 保护；[PackDelivery.push] 在锁外调用，避免平台侧回调
- * 反向进入时死锁。tick 跑在平台的异步调度器上，默认 50 ms 一次。</p>
+ * <p>线程模型：队列状态由 [lock] 保护，平台推送在队列锁外调用。
+ * 单次派发与关闭共用实例锁，避免关闭时收回正在派发的任务。tick 跑在平台的异步调度器上，默认 50 ms 一次。</p>
  */
 class FanoutController @JvmOverloads constructor(
     private val delivery: PackDelivery,
@@ -216,11 +216,19 @@ class FanoutController @JvmOverloads constructor(
 
     /** 当前队列与窗口。 */
     fun stats(): Stats = synchronized(lock) {
-        Stats(joinQueue.size + broadcastQueue.size, inflight.size, pushed, completed, failed, declined, dropped, retried, window)
+        Stats(pending.size, inflight.size, pushed, completed, failed, declined, dropped, retried, window)
     }
 
     override fun close() {
+        closeAndDrainPendingJoins()
+    }
+
+    /** 与单次平台派发互斥，只交接还没首次派发的进服请求。 */
+    @Synchronized
+    fun closeAndDrainPendingJoins(): Set<UUID> {
         synchronized(lock) {
+            val joins = mutableSetOf<UUID>()
+            for (task in pending.values) if (task.join && task.attempts == 0) joins.add(task.player)
             closed = true
             ticker?.cancel()
             ticker = null
@@ -228,6 +236,7 @@ class FanoutController @JvmOverloads constructor(
             broadcastQueue.clear()
             inflight.clear()
             pending.clear()
+            return joins
         }
     }
 
@@ -252,35 +261,36 @@ class FanoutController @JvmOverloads constructor(
         try {
             synchronized(lock) {
                 expireInflight(now)
-                while (due.size < TICK_LIMIT && inflight.size < window) {
+                while (due.size < TICK_LIMIT && inflight.size + due.size < window) {
                     val head = takeReady(now) ?: break
-                val latest = pending[head.player]
-                if (latest == null || latest.seq != head.seq) {
-                    // 队列里的旧代任务：已被更新的任务替换，丢掉旧项即可。
-                    dropped++
-                    continue
-                }
-                if (inflight.containsKey(head.player)) {
-                    // 上一代还没回执：把这一代按重试间隔延后，新包不能丢。
-                    val delayed = head.copy(readyAt = now + retryDelayMs)
-                    pending[head.player] = delayed
-                    if (head.join) {
-                        joinQueue.add(delayed)
-                    } else {
-                        broadcastQueue.add(delayed)
+                    val latest = pending[head.player]
+                    if (latest == null || latest.seq != head.seq) {
+                        // 队列里的旧代任务：已被更新的任务替换，丢掉旧项即可。
+                        dropped++
+                        continue
                     }
-                    continue
-                }
-                pending.remove(head.player)
-                inflight[head.player] = Inflight(head.sha1, head.url, now, head.attempts, head.force, head.join)
+                    if (inflight.containsKey(head.player)) {
+                        // 上一代还没回执：把这一代按重试间隔延后，新包不能丢。
+                        val delayed = head.copy(readyAt = now + retryDelayMs)
+                        pending[head.player] = delayed
+                        if (head.join) {
+                            joinQueue.add(delayed)
+                        } else {
+                            broadcastQueue.add(delayed)
+                        }
+                        continue
+                    }
+                    // 取出后仍属 pending，直到实际派发前都允许退服、替换和重载交接。
                     due.add(head)
                 }
                 windowPushes += due.size
                 rampWindow(now)
             }
-            for (task in due) {
-                if (synchronized(lock) { closed }) {
-                    break
+            for (task in due) synchronized(this) dispatch@{
+                synchronized(lock) {
+                    if (closed) return
+                    if (!pending.remove(task.player, task)) return@dispatch
+                    inflight[task.player] = Inflight(task.sha1, task.url, now, task.attempts, task.force, task.join)
                 }
                 val accepted = try {
                     delivery.push(task.player, PackTarget(task.url, task.sha1), task.force)

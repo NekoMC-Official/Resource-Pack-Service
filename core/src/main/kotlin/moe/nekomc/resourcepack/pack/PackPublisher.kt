@@ -116,14 +116,18 @@ class PackPublisher(private val plugin: PackHost) {
     /** 旧发布器已停用，新发布器尚未激活，进退服与重载由通道管理器串行处理。 */
     internal fun inheritEarlyJoins(previous: PackPublisher) {
         synchronized(previous.earlyJoins) {
-            earlyJoins.addAll(previous.earlyJoins)
-            previous.earlyJoins.clear()
+            synchronized(earlyJoins) {
+                earlyJoins.addAll(previous.earlyJoins)
+                previous.earlyJoins.clear()
+            }
         }
     }
 
     fun playerLeft(player: UUID) {
-        synchronized(earlyJoins) { earlyJoins.remove(player) }
-        fanoutOrNull()?.playerLeft(player)
+        synchronized(earlyJoins) {
+            earlyJoins.remove(player)
+            fanoutOrNull()?.playerLeft(player)
+        }
     }
 
     fun building(): Boolean = synchronized(roundLock) { running }
@@ -205,7 +209,12 @@ class PackPublisher(private val plugin: PackHost) {
     }
 
     fun supersede() {
-        synchronized(publicationLock) { active.set(false) }
+        synchronized(publicationLock) {
+            synchronized(earlyJoins) {
+                active.set(false)
+                fanoutRef.getAndSet(null)?.let { earlyJoins.addAll(it.closeAndDrainPendingJoins()) }
+            }
+        }
         val rounds = synchronized(roundLock) {
             listOfNotNull(inFlight, pending).also {
                 inFlight = null
@@ -215,7 +224,6 @@ class PackPublisher(private val plugin: PackHost) {
         }
         val failure = unavailable("发布器已被替换")
         rounds.forEach { it.finish(failure) }
-        fanoutRef.getAndSet(null)?.close()
     }
 
     /**
@@ -227,7 +235,7 @@ class PackPublisher(private val plugin: PackHost) {
         }
         val delivery = plugin.delivery() ?: return null
         fanoutRef.get()?.let { return it }
-        synchronized(roundLock) {
+        synchronized(earlyJoins) {
             if (!active.get()) return null
             fanoutRef.get()?.let { return it }
             val config = plugin.config()
@@ -376,11 +384,11 @@ class PackPublisher(private val plugin: PackHost) {
                 lastFingerprint = key
                 changed
             }
-            if (!active.get()) return
             try {
                 synchronized(earlyJoins) {
+                    if (!active.get()) return
                     if (result != null && earlyJoins.isNotEmpty()) fanout()?.enqueue(earlyJoins.toList(), sha1, true)
-                    if (active.get()) earlyJoins.clear()
+                    earlyJoins.clear()
                 }
                 if (result != null && changed && announce) {
                     announce(result)

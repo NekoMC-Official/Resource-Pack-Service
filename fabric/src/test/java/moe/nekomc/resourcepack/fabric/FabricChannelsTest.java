@@ -2,6 +2,7 @@ package moe.nekomc.resourcepack.fabric;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -14,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
@@ -26,6 +28,7 @@ import moe.nekomc.resourcepack.api.ResourcePackService;
 import moe.nekomc.resourcepack.config.RpsConfig;
 import moe.nekomc.resourcepack.core.Hashing;
 import moe.nekomc.resourcepack.core.ZipSource;
+import moe.nekomc.resourcepack.delivery.ChannelDelivery;
 import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.delivery.PackTarget;
 import moe.nekomc.resourcepack.merge.RustPackServe;
@@ -327,6 +330,55 @@ class FabricChannelsTest {
         fanout.enqueue(List.of(online), ready.sha1(), true);
         assertEquals(1, fanout.stats().getQueued());
         assertEquals(1, fanout.stats().getDropped());
+    }
+
+    @Test
+    void reloadBeforeFirstFanoutTickDispatchesOnlyTheRemainingJoinOnce() throws Exception {
+        var channel = load("channels: {a: {required: true, push-mode: none}}\nreconcile: {managed-channels: [a]}")
+                .channel("a");
+        var online = UUID.randomUUID();
+        var left = UUID.randomUUID();
+        platform.channels().join(online, id -> assertEquals(channel.packUuid(), id));
+        platform.channels().join(left, id -> assertEquals(channel.packUuid(), id));
+        change(channel, true);
+        var original = runtime("a").getPublisher();
+        assertEquals(2, original.fanoutOrNull().stats().getQueued());
+        assertEquals(0, original.fanoutOrNull().stats().getPushed());
+        platform.channels().quit(left);
+
+        var pushed = new CopyOnWriteArrayList<UUID>();
+        var source = new FabricConfigSource(Map.of(
+                "channels", Map.of("a", Map.of("required", true, "push-mode", "none", "prompt", "updated")),
+                "reconcile", Map.of("managed-channels", List.of("a")), "watch", Map.of("enabled", false),
+                "delivery", Map.of("http", Map.of("port", 0, "bind", "localhost"), "fanout", Map.of("jitter-ms", 0))));
+        platform.channels().reload(RpsConfig.loadChannels(source, dir, null), platform.engineConfig(), (runtime, http) -> {
+            var delivery = new FabricPackDelivery(platform, runtime, http);
+            // 只替换实际发包，保留发布、地址解析和异步调度。
+            return (ChannelDelivery) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{ChannelDelivery.class},
+                    (proxy, method, args) -> {
+                        if (!method.getName().equals("push")) return method.invoke(delivery, args);
+                        pushed.add((UUID) args[0]);
+                        return 1;
+                    });
+        }, id -> fail("unexpected withdrawal"));
+        var replacement = runtime("a").getPublisher();
+        assertNotSame(original, replacement);
+        var future = channel.rebuildAsync(false);
+        platform.tick();
+        var ready = future.get(10, TimeUnit.SECONDS);
+        assertTrue(ready.ok(), ready.error());
+        var fanout = replacement.fanoutOrNull();
+        assertNotNull(fanout);
+        assertEquals(1, fanout.stats().getQueued());
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (fanout.stats().getPushed() == 0 && System.nanoTime() < deadline) {
+            platform.tick();
+            Thread.sleep(5);
+        }
+        assertEquals(List.of(online), pushed);
+        assertEquals(1, fanout.stats().getPushed());
+        assertEquals(0, fanout.stats().getQueued());
+        assertTrue(fanout.closeAndDrainPendingJoins().isEmpty());
     }
 
     @Test

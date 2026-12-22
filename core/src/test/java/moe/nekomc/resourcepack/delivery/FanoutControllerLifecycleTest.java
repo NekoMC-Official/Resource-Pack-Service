@@ -38,6 +38,27 @@ class FanoutControllerLifecycleTest {
     }
 
     @Test
+    void closingDuringDispatchRecoversOnlyUnsentJoinsFromTheSameTick() {
+        var controller = controller(8, 0, 1, false);
+        var first = UUID.randomUUID();
+        var next = UUID.randomUUID();
+        var left = UUID.randomUUID();
+        var recovered = new ArrayList<UUID>();
+        controller.enqueue(List.of(first, next, left), "sha", true);
+        controller.enqueue(List.of(UUID.randomUUID()), "sha", false);
+        delivery.onPush = () -> {
+            controller.onStatus(first, PackStatus.FAILED, "sha");
+            controller.playerLeft(left);
+            recovered.addAll(controller.closeAndDrainPendingJoins());
+        };
+        scheduler.tick();
+        assertEquals(List.of(first), delivery.pushed);
+        assertEquals(1, controller.stats().getRetried());
+        assertEquals(List.of(next), recovered);
+        assertTrue(controller.closeAndDrainPendingJoins().isEmpty());
+    }
+
+    @Test
     void staleReceiptDoesNotReleaseSlot() {
         FanoutController controller = controller(64, 0, 1, false);
         UUID player = UUID.randomUUID();
@@ -256,6 +277,7 @@ class FanoutControllerLifecycleTest {
         final List<UUID> pushed = new ArrayList<>();
         final Map<UUID, String> loaded = new HashMap<>();
         int accepted = 1;
+        Runnable onPush = () -> {};
         String sentSha1 = "";
         final List<String> sentSha1s = new ArrayList<>();
         boolean sentForce;
@@ -271,6 +293,7 @@ class FanoutControllerLifecycleTest {
                 return 0;
             }
             pushed.add(player);
+            onPush.run();
             sentSha1 = sha1;
             sentSha1s.add(sha1);
             sentForce = force;
