@@ -15,22 +15,31 @@ import moe.nekomc.resourcepack.core.ZipSource
  *
  * 这里刻意不缓存构建结果——版本、地址、摘要都以发布器为准，避免两边各存一份对不上。
  */
-class RegisteredSources(
+class RegisteredSources @JvmOverloads constructor(
     private val registry: Supplier<SourceRegistry>,
-    private val host: Host
+    private val host: Host,
+    private val identity: Supplier<PackChannel> = Supplier { PackChannel.DEFAULT },
+    private val channels: Supplier<Map<String, RegisteredSources>>? = null
 ) : ResourcePackService {
+
+    override fun id(): String = identity.get().id()
+    override fun packUuid(): UUID = identity.get().uuid()
+    override fun channelIds(): Set<String> = java.util.Set.copyOf(channels?.get()?.keys ?: setOf(id()))
+    override fun channel(channelId: String?): RegisteredSources =
+        channels?.get()?.get(channelId) ?: if (channels == null && channelId == id()) this
+        else throw IllegalArgumentException("通道未启用：$channelId")
 
     override fun register(source: PackSource?): Boolean =
         source != null && batch(listOf(source), emptySet())
 
     override fun unregister(id: String): Boolean {
-        if (id.isBlank() || !registry.get().updateDynamic(emptyMap(), setOf(id))) return false
+        if (!host.active() || id.isBlank() || !registry.get().updateDynamic(emptyMap(), setOf(id))) return false
         host.rebuild(false)
         return true
     }
 
     override fun batch(upserts: List<PackSource>, removals: Set<String>): Boolean {
-        if (upserts.isEmpty() && removals.isEmpty()) return false
+        if (!host.active() || (upserts.isEmpty() && removals.isEmpty())) return false
         if (!applyBatch(upserts, removals)) return false
         host.rebuild(false)
         return true
@@ -39,11 +48,13 @@ class RegisteredSources(
     override fun batchAndRebuildAsync(
         upserts: List<PackSource>, removals: Set<String>, forcePush: Boolean
     ): CompletableFuture<BuildResult> {
+        if (!host.active()) return CompletableFuture.completedFuture(host.snapshot())
         if (upserts.isEmpty() && removals.isEmpty()) {
             return if (forcePush) host.rebuildAsync(true) else CompletableFuture.completedFuture(host.snapshot())
         }
         if (!applyBatch(upserts, removals)) {
-            return CompletableFuture.completedFuture(BuildResult.unavailable("来源批次无效：检查 id、文件及重复项"))
+            return CompletableFuture.completedFuture(BuildResult(false, "", 0, "", 0, 0, "来源批次无效：检查 id、文件及重复项",
+                0, false, emptyMap(), id(), packUuid()))
         }
         return host.rebuildAsync(forcePush)
     }

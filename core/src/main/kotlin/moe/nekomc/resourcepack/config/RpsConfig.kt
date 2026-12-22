@@ -1,6 +1,6 @@
 package moe.nekomc.resourcepack.config
 
-import java.nio.file.Files
+import java.util.UUID
 import java.nio.file.Path
 import moe.nekomc.resourcepack.core.ZipSource
 import moe.nekomc.resourcepack.merge.MergeGuards
@@ -11,9 +11,11 @@ import moe.nekomc.resourcepack.platform.ConfigSource
  * 插件配置的只读快照（Kotlin 编排层）。
  *
  * 解析、默认值、相对路径归这里管；Java 侧只读结果。字段一律用显式函数暴露，
- * 不用 data class，避免把 Kotlin 语法泄漏成跨语言 API。
+ * 重载时比较完整快照，只替换配置变化的通道。
  */
-class RpsConfig private constructor(
+@ConsistentCopyVisibility
+data class RpsConfig private constructor(
+    val channel: PackChannel,
     private val requiredFlag: Boolean,
     private val announceRequiredFlag: Boolean,
     private val promptText: String,
@@ -63,6 +65,8 @@ class RpsConfig private constructor(
     private val communityRemoteRequireHttps: Boolean,
     private val communityRemotePinSha1: String
 ) {
+
+    override fun toString() = "RpsConfig(${channel.id()})"
 
     /** 资源包是否必装：客户端拒绝时断开。 */
     fun required(): Boolean = requiredFlag
@@ -210,17 +214,96 @@ class RpsConfig private constructor(
 
         /** 从 config.yml 读一份快照；相对路径按 serverRoot 解析。 */
         @JvmStatic
-        fun load(config: ConfigSource, serverRoot: Path, defaultCommunityDir: Path? = null): RpsConfig {
+        fun load(config: ConfigSource, serverRoot: Path, defaultCommunityDir: Path? = null): RpsConfig =
+            loadChannels(config, serverRoot, defaultCommunityDir).active.getValue("default")
+
+        @JvmStatic
+        fun loadChannels(config: ConfigSource, serverRoot: Path, defaultCommunityDir: Path?): ChannelPlan {
+            val sections = config.get("channels") ?: emptyMap<String, Any>()
+            require(sections is Map<*, *>) { "channels 必须是映射" }
+            val active = linkedMapOf<String, RpsConfig>()
+            val known = mutableMapOf<String, UUID>()
+            fun identity(id: String, raw: Any?): PackChannel {
+                val uuid = if (raw == null || raw == "") known[id] else {
+                    val text = raw.toString()
+                    val parsed = runCatching { UUID.fromString(text) }.getOrNull()
+                    require(parsed != null && parsed.toString().equals(text, true)) { "通道 $id 的 UUID 无效" }
+                    parsed
+                }
+                val channel = PackChannel(id, uuid)
+                require(known.putIfAbsent(id, channel.uuid()) == null || known[id] == channel.uuid()) {
+                    "通道 $id 的 UUID 与托管配置不一致"
+                }
+                return channel
+            }
+            val ids = linkedSetOf("default")
+            sections.keys.forEach {
+                require(it is String) { "通道 ID 必须是字符串" }
+                PackChannel(it)
+                ids.add(it)
+            }
+            for (id in ids) {
+                val key = "channels.$id"
+                if (id in sections) {
+                    val values = config.get(key)
+                    require(values is Map<*, *> && values.keys.all { it in channelKeys }) {
+                        "$key 需要有效的通道配置，支持 $channelKeys"
+                    }
+                }
+                val channel = identity(id, config.get("$key.uuid"))
+                val enabled = config.get("$key.enabled") ?: true
+                require(enabled is Boolean && (enabled || id != "default")) { "$key.enabled 无效，default 必须启用" }
+                val settings = loadOne(config, serverRoot, defaultCommunityDir, channel)
+                if (enabled) active[id] = settings
+            }
+            val managed = linkedSetOf<UUID>()
+            when (val raw = config.get("reconcile.managed-channels")) {
+                null -> Unit
+                is List<*> -> raw.forEach {
+                    require(it is String) { "托管通道列表需要字符串 ID" }
+                    managed.add(identity(it, null).uuid())
+                }
+                is Map<*, *> -> raw.forEach { (id, value) ->
+                    require(id is String) { "托管通道映射需要字符串 ID" }
+                    managed.add(identity(id, value).uuid())
+                }
+                else -> throw IllegalArgumentException("reconcile.managed-channels 需要列表或 ID 到 UUID 的映射")
+            }
+            require(known.values.toSet().size == known.size) { "不同通道不能共用 UUID" }
+            return ChannelPlan(java.util.Collections.unmodifiableMap(active), java.util.Set.copyOf(managed))
+        }
+
+        private val channelKeys = setOf("enabled", "uuid", "required", "announce-required", "push-mode",
+            "prompt", "reject-message", "sources")
+
+        private fun loadOne(config: ConfigSource, serverRoot: Path, defaultCommunityDir: Path?, channel: PackChannel): RpsConfig {
+            val prefix = "channels.${channel.id()}."
+            fun flag(name: String, fallback: Boolean): Boolean {
+                val value = config.get(prefix + name) ?: return fallback
+                require(value is Boolean) { "$prefix$name 必须是布尔值" }
+                return value
+            }
+            fun text(name: String, fallback: String): String {
+                val value = config.get(prefix + name) ?: return fallback
+                require(value is String) { "$prefix$name 必须是字符串" }
+                return value
+            }
             val root = serverRoot.toAbsolutePath().normalize()
             val output = root.resolve(config.getString("output.dir", "merged") ?: "merged").normalize()
 
             val sources = ArrayList<ZipSource>()
-            for (raw in config.getMapList("sources")) {
+            val sourceKey = if (channel.id() == "default" && !config.isSet(prefix + "sources")) "sources" else prefix + "sources"
+            val rows = config.getMapList(sourceKey)
+            if (config.isSet(sourceKey)) {
+                require((config.get(sourceKey) as? List<*>)?.size == rows.size) { "$sourceKey 必须是来源列表" }
+            }
+            val seen = mutableSetOf<String>()
+            for (raw in rows) {
                 val id = (raw["id"] as? String)?.trim().orEmpty()
                 val path = (raw["path"] as? String)?.trim().orEmpty()
-                if (id.isEmpty() || path.isEmpty()) {
-                    continue
-                }
+                require(id.isNotEmpty() && path.isNotEmpty() && seen.add(id)) { "$sourceKey 的 id 或 path 为空，或 id 重复：$id" }
+                require(raw["enabled"] == null || raw["enabled"] is Boolean) { "$sourceKey 的 enabled 无效" }
+                require(raw["priority"] == null || raw["priority"] is Int) { "$sourceKey 的 priority 无效" }
                 val enabled = raw["enabled"] as? Boolean ?: true
                 val priority = (raw["priority"] as? Number)?.toInt() ?: 0
                 val namespaces = (raw["namespaces"] as? List<*>)
@@ -259,9 +342,14 @@ class RpsConfig private constructor(
         val communityRemoteMaxPack = config.getLong("community.remote.max-pack-bytes", 67_108_864L).coerceAtLeast(1L)
             val interval = config.getLong("watch.interval-seconds", 60L)
 
-            val requiredFlagValue = config.getBoolean("provider.required", false)
+            val requiredFlagValue = flag("required", config.getBoolean("provider.required", false))
             val announceRequiredValue =
-                config.getBoolean("provider.announce-required", requiredFlagValue)
+                flag("announce-required", if (config.isSet(prefix + "required")) requiredFlagValue
+                    else config.getBoolean("provider.announce-required", requiredFlagValue))
+            val pushMode = text("push-mode", config.getString("push.mode", "notify") ?: "notify").lowercase()
+            require(pushMode in setOf("notify", "force", "none")) { "${prefix}push-mode 无效：$pushMode" }
+            val port = config.get("delivery.http.port")?.toString() ?: "25580"
+            require(port.toIntOrNull() in 0..65535) { "delivery.http.port 无效" }
 
             val protectModeRaw =
                 (config.getString("merge.protect.mode", "off") ?: "off").trim().lowercase()
@@ -283,8 +371,13 @@ class RpsConfig private constructor(
                     "off"
                 }
 
+            val policy = config.getString("merge.policy", "override") ?: "override"
+            require(policy in setOf("first", "override", "strict")) { "merge.policy 无效：$policy" }
             val publicUrl = config.getString("delivery.http.public-url", "").orEmpty().trim()
             if (publicUrl.isNotEmpty()) PackChannel.publicAddress(publicUrl)
+            require(config.getBoolean("delivery.http.enabled", true) || publicUrl.isNotEmpty()) {
+                "关闭内置 HTTP 时必须配置 delivery.http.public-url"
+            }
             val httpPath = (config.getString("delivery.http.path", "/pack/merged.zip") ?: "/pack/merged.zip")
                 .trim().ifBlank { "/pack/merged.zip" }
             var variantPath = (config.getString("delivery.http.variant-path", "/pack/v/") ?: "/pack/v/").trim()
@@ -297,12 +390,13 @@ class RpsConfig private constructor(
             }
 
             return RpsConfig(
+                channel = channel,
                 requiredFlag = requiredFlagValue,
                 announceRequiredFlag = announceRequiredValue,
-                promptText = config.getString("provider.prompt", "") ?: "",
-                rejectText = config.getString("provider.reject-message", DEFAULT_REJECT) ?: DEFAULT_REJECT,
+                promptText = text("prompt", config.getString("provider.prompt", "") ?: ""),
+                rejectText = text("reject-message", config.getString("provider.reject-message", DEFAULT_REJECT) ?: DEFAULT_REJECT),
                 guards = MergeGuards.load(config),
-                policyName = config.getString("merge.policy", "override") ?: "override",
+                policyName = policy,
                 jsonMergeEnabled = config.getBoolean("merge.json-merge", true),
                 protectModeName = protectMode,
                 protectSaltText = config.getString("merge.protect.salt", "rps-pack") ?: "rps-pack",
@@ -313,14 +407,14 @@ class RpsConfig private constructor(
                 sourceList = sources.toList(),
                 watchOn = config.getBoolean("watch.enabled", true),
                 watchInterval = interval,
-                pushModeName = (config.getString("push.mode", "notify") ?: "notify").lowercase(),
+                pushModeName = pushMode,
                 notifyText = config.getString("push.notify-message", DEFAULT_NOTIFY) ?: DEFAULT_NOTIFY,
                 joinDelay = config.getInt("delivery.join-delay-ticks", 1).coerceAtLeast(0),
                 statusFeedbackOn = config.getBoolean("delivery.status-feedback", true),
                 serveEarly = config.getBoolean("startup.serve-before-ready", false),
                 httpOn = config.getBoolean("delivery.http.enabled", true),
                 httpBindAddress = config.getString("delivery.http.bind", "0.0.0.0") ?: "0.0.0.0",
-                httpPortNumber = config.getInt("delivery.http.port", 25580).coerceIn(0, 65535),
+                httpPortNumber = port.toInt(),
                 httpUrlPath = httpPath,
                 httpPublicUrl = publicUrl,
                 httpMaxConcurrent = config.getInt("delivery.http.max-concurrent", 64).coerceIn(1, 256),
@@ -357,3 +451,5 @@ class RpsConfig private constructor(
         }
     }
 }
+
+class ChannelPlan(val active: Map<String, RpsConfig>, val managed: Set<UUID>)

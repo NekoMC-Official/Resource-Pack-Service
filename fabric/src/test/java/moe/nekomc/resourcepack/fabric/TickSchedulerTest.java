@@ -17,6 +17,17 @@ class TickSchedulerTest {
     }
 
     @Test
+    void cancelledAsyncTasksStayCancelledWhenTimersAreDispatched() throws Exception {
+        var latch = new java.util.concurrent.CountDownLatch(1);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        scheduler.runAsyncTimer(0, 1, calls::incrementAndGet).cancel();
+        scheduler.runAsyncNow(latch::countDown);
+        scheduler.tick();
+        assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(0, calls.get());
+    }
+
+    @Test
     void runsOnceOnTheServerThreadAfterExactly240Ticks() {
         var calls = new ArrayList<Thread>();
         scheduler.tick();

@@ -24,6 +24,8 @@ interface CommandHost {
 
     fun registry(): SourceRegistry
 
+    fun channels(): moe.nekomc.resourcepack.pack.ChannelManager? = null
+
     fun publisher(): PackPublisher?
 
     fun delivery(): PackDelivery?

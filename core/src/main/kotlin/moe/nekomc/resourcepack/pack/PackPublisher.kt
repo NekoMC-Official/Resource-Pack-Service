@@ -10,6 +10,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -45,10 +46,14 @@ class PackPublisher(private val plugin: PackHost) {
         }
     }
 
-    private val channel = PackChannel.DEFAULT
+    private val channel by lazy { plugin.config().channel }
+    private fun reportDir(output: Path) = if (channel.id() == "default") output else channel.directory(output)
+    private fun unavailable(message: String) =
+        BuildResult(false, "", 0, "", 0, 0, message, 0, false, emptyMap(), channel.id(), channel.uuid())
     private val current = AtomicReference(Publication(PackSnapshot.empty(), false))
     private val roundLock = Any()
     private val publicationLock = Any()
+    private val earlyJoins = mutableSetOf<UUID>()
     private var running = false
     private var pending: Round? = null
     private var inFlight: Round? = null
@@ -63,10 +68,11 @@ class PackPublisher(private val plugin: PackHost) {
     fun isActive(): Boolean = active.get()
 
     fun buildResult(): BuildResult {
+        if (!active.get()) return unavailable("发布器已被替换")
         val (value, ok) = current.get()
         val empty = value.revision() > 0 && value.sha1().isEmpty()
         return BuildResult(ok, value.sha1(), value.version().toLong(), value.url(), value.entries(),
-            value.bytes(), value.error(), value.revision(), empty, value.includedSources())
+            value.bytes(), value.error(), value.revision(), empty, value.includedSources(), channel.id(), channel.uuid())
     }
 
     /** 社区包按插件绑定筛选后的来源；由插件入口在启动/重载/插件启停时刷新。 */
@@ -94,6 +100,26 @@ class PackPublisher(private val plugin: PackHost) {
 
     fun communitySources(): List<ZipSource> = community.get()
 
+    /** 首次发布可能晚于进服延迟。记录玩家，避免 notify 或 none 模式漏推。 */
+    fun join(player: UUID): Boolean = synchronized(earlyJoins) {
+        val snapshot = snapshot()
+        if (!active.get()) return false
+        if (snapshot.ready()) {
+            fanout()?.enqueue(listOf(player), snapshot.sha1(), true)
+            return true
+        }
+        if (snapshot.revision() == 0L && snapshot.error().isBlank()) {
+            earlyJoins.add(player)
+            return true
+        }
+        false
+    }
+
+    fun playerLeft(player: UUID) {
+        synchronized(earlyJoins) { earlyJoins.remove(player) }
+        fanoutOrNull()?.playerLeft(player)
+    }
+
     fun building(): Boolean = synchronized(roundLock) { running }
 
     fun rebuildAsync(announce: Boolean): CompletableFuture<BuildResult> =
@@ -104,7 +130,7 @@ class PackPublisher(private val plugin: PackHost) {
     private fun request(announce: Boolean, waiter: CompletableFuture<BuildResult>?) {
         synchronized(roundLock) {
             if (!active.get()) {
-                waiter?.complete(BuildResult.unavailable("发布器已被替换"))
+                waiter?.complete(unavailable("发布器已被替换"))
                 return
             }
             val round = pending ?: Round().also { pending = it }
@@ -124,7 +150,7 @@ class PackPublisher(private val plugin: PackHost) {
                 running = false
                 pending.also { pending = null }
             }
-            val result = BuildResult.unavailable("无法排程合成：" + detail(error))
+            val result = unavailable("无法排程合成：" + detail(error))
             failed?.finish(result)
             plugin.logger().warning(result.error())
         }
@@ -153,7 +179,7 @@ class PackPublisher(private val plugin: PackHost) {
                 }
                 val result = synchronized(roundLock) {
                     if (inFlight == null) return
-                    val result = if (active.get()) buildResult() else BuildResult.unavailable("发布器已被替换")
+                    val result = if (active.get()) buildResult() else unavailable("发布器已被替换")
                     inFlight = null
                     result
                 }
@@ -167,7 +193,7 @@ class PackPublisher(private val plugin: PackHost) {
                 running = active.get() && pending != null
                 aborted to running
             }
-            aborted?.finish(BuildResult.unavailable("合成意外终止"))
+            aborted?.finish(unavailable("合成意外终止"))
             if (restart) schedule()
         }
     }
@@ -181,7 +207,7 @@ class PackPublisher(private val plugin: PackHost) {
                 running = false
             }
         }
-        val failure = BuildResult.unavailable("发布器已被替换")
+        val failure = unavailable("发布器已被替换")
         rounds.forEach { it.finish(failure) }
         fanoutRef.getAndSet(null)?.close()
     }
@@ -228,7 +254,7 @@ class PackPublisher(private val plugin: PackHost) {
 
     /** 两版条目差异，第一条是汇总。 */
     @JvmOverloads
-    fun diffReport(limit: Int = 20): List<String> = EntryManifest.report(plugin.config().outputDir(), limit)
+    fun diffReport(limit: Int = 20): List<String> = EntryManifest.report(reportDir(plugin.config().outputDir()), limit)
 
     private fun build(announce: Boolean) {
         val config = plugin.config()
@@ -269,7 +295,7 @@ class PackPublisher(private val plugin: PackHost) {
             }
             val key = fingerprint.hex()
             val (previous, success) = current.get()
-            val target = output.resolve("merged.zip")
+            val target = reportDir(output).resolve("merged.zip")
             if (key == lastFingerprint && success &&
                 (zips.isEmpty() || (Files.isRegularFile(target) &&
                     Files.isRegularFile(channel.file(output, previous.sha1()))))) {
@@ -343,6 +369,10 @@ class PackPublisher(private val plugin: PackHost) {
             }
             if (!active.get()) return
             try {
+                synchronized(earlyJoins) {
+                    if (result != null && earlyJoins.isNotEmpty()) fanout()?.enqueue(earlyJoins.toList(), sha1, true)
+                    earlyJoins.clear()
+                }
                 if (result != null && changed && announce) {
                     announce(result)
                 }
@@ -352,8 +382,8 @@ class PackPublisher(private val plugin: PackHost) {
             cleanRetired(output, sha1)
             try {
                 if (result != null && immutable != null) {
-                    EntryManifest.rotateAndWrite(output, immutable)
-                    ConflictReport.write(output, snapshot(), result)
+                    EntryManifest.rotateAndWrite(reportDir(output), immutable)
+                    ConflictReport.write(reportDir(output), snapshot(), result)
                 }
             } catch (exception: Exception) {
                 plugin.logger().warning("写入合成报告失败：" + exception.message)
@@ -414,7 +444,8 @@ class PackPublisher(private val plugin: PackHost) {
                 }
             }
             else -> {
-                val message = config.notifyMessage()
+                val message = if (channel.id() == "default") config.notifyMessage()
+                    else config.notifyMessage().replace("/rps push'", "/rps push @${channel.id()}'")
                 for (player in plugin.onlinePlayers()) {
                     player.sendMessage(message)
                 }

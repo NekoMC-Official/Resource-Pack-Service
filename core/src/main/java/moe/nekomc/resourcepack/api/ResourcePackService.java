@@ -18,7 +18,21 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>新增方法都带默认实现，已有实现类不需要改动即可编译。</p>
  */
-public interface ResourcePackService {
+public interface ResourcePackService extends PackChannel {
+
+    /** 非法、未配置或未启用的通道抛出 IllegalArgumentException。 */
+    default PackChannel channel(String channelId) {
+        if ("default".equals(channelId)) return this;
+        throw new IllegalArgumentException("通道未启用：" + channelId);
+    }
+
+    default Set<String> channelIds() { return Set.of("default"); }
+
+    default String id() { return "default"; }
+
+    default UUID packUuid() { return moe.nekomc.resourcepack.pack.PackChannel.DEFAULT.uuid(); }
+
+    default long revision() { return snapshot().revision(); }
 
     /** 登记或替换一个来源；id 为空、文件为空时返回 false。会触发一次异步重建。 */
     boolean register(PackSource source);
@@ -82,7 +96,7 @@ public interface ResourcePackService {
     }
 
     /**
-     * 当前快照。{@code sha1} 与客户端实际下载的 merged.zip 逐字节一致；{@code url} 是
+     * 当前快照。{@code sha1} 与客户端实际下载的资源包 逐字节一致；{@code url} 是
      * 包含通道和内容摘要的地址，空态为空串。失败时保留上一次成功构建的字段，并带上 {@code error}。
      */
     default BuildResult snapshot() {
@@ -122,7 +136,7 @@ public interface ResourcePackService {
      * 向指定在线玩家重推，返回排程的推送数（0 表示没有地址或玩家不在线）。
      *
      * <p><b>force 语义：</b>服务端不按 SHA-1 去重，{@code force=false} 也会调用
-     * {@code setResourcePack}。客户端必装提示由 provider.announce-required 控制，拒绝策略由 provider.required 控制。</p>
+     * {@code addResourcePack}。客户端必装提示由 provider.announce-required 控制，拒绝策略由 provider.required 控制。</p>
      */
     int push(UUID player, boolean force);
 }
