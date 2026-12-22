@@ -1,6 +1,6 @@
 # Resource Pack Service
 
-> 把多个插件各自产出的资源包，合成一份，再由本插件统一下发。
+> 按通道合并本地资源包，在 Paper、Folia 和 Fabric 服务端统一发布、推送和撤回。
 
 [![CI](https://github.com/NekoMC-Official/Resource-Pack-Service/actions/workflows/ci.yml/badge.svg)](https://github.com/NekoMC-Official/Resource-Pack-Service/actions/workflows/ci.yml)
 [![Auto Release](https://github.com/NekoMC-Official/Resource-Pack-Service/actions/workflows/auto-release.yml/badge.svg)](https://github.com/NekoMC-Official/Resource-Pack-Service/actions/workflows/auto-release.yml)
@@ -37,11 +37,11 @@ Resource Pack Service：别的插件只管交出自己的 zip；合并、版本�
 
 ## 为什么需要它
 
-客户端行为：它只保存一个资源包地址。
+现代客户端可同时加载多个服务端包。每个包需要稳定的 UUID，切服时也要明确哪些包由本服务负责撤回。
 
 | 做法 | 结果 |
 | --- | --- |
-| 每个插件自己 `setResourcePack` | 客户端只留最后一个包，其它材质全部失效 |
+| 每个插件自己 `setResourcePack` | 覆盖式推送可能清掉其它包 |
 | 手动合并成一个 zip | 每次任一来源更新都要重打、重传，漏文件、忘版本是常态 |
 | 本插件 | 来源自动发现、分层合并、内容寻址、内置下载与推送|
 
@@ -144,17 +144,17 @@ delivery:
 - 公网 / NAT / 反向代理：填**完整可访问地址**，例如
   `public-url: "https://mc.example.com/pack/merged.zip"`。地址须为 HTTP(S) 绝对地址，反向代理需转发 `/packs/`。服务会把末尾的兼容路径换成摘要路径，保留代理前缀和查询串。
 - 只用 CDN 或对象存储：把 `http.enabled` 设为 `false`，只填 `public-url`；推送仍然可用，
-  需自行将 `output.dir` 下的 `packs/default/<sha1>.zip` 同步到对应地址，并管理旧文件和缓存失效。启用内置出口时，监听失败会导致发布失败，即使设置了公网地址。
+  需自行将 `output.dir` 下的 `packs/<channelId>/<sha1>.zip` 同步到对应地址，并管理旧文件和缓存失效。启用内置出口时，监听失败会导致发布失败，即使设置了公网地址。
 
 ## 快速开始
 
 ~~~yaml
 sources:
-  - id: "bettermodel/base"
+  - id: "base"
     enabled: true
-    path: "plugins/BetterModel/build.zip"
+    path: "packs/base.zip"
     priority: -100
-    namespaces: ["bettermodel"]
+    namespaces: ["example"]
 
 community:
   enabled: true
@@ -180,6 +180,30 @@ community:
 
 ## 配置
 
+### 通道和跨服撤包
+
+没有 `channels` 时只启用 `default`。顶层 `sources` 与社区来源进入默认通道，显式 `channels.default.sources` 会替换顶层来源列表。其它通道只读取自己的 `sources` 和 API 登记。
+
+~~~yaml
+channels:
+  extra:
+    enabled: true
+    required: true
+    announce-required: false
+    push-mode: force
+    prompt: "下载附加资源"
+    sources:
+      - {id: layer, path: packs/extra.zip, priority: 10}
+reconcile:
+  managed-channels: [default, extra, seasonal]
+~~~
+
+- ID 匹配 `[a-z0-9_-]+`。`default` 常驻。通道继承 `provider` 和 `push.mode`，可单独改写上例各项及 `reject-message`。通道显式设置 `required` 时，未写的 `announce-required` 跟随该值。
+- 进服时每个已发布的非空通道都推送。示例中本服未启用 `seasonal`，会按它的 UUID 撤包。返回启用了该通道的服务器会重新收到它。只把本服务负责的 ID 放入托管清单，清单本身不会创建通道。
+- UUID 默认由 UTF-8 字符串 `rps:channel:<id>` 经 `UUID.nameUUIDFromBytes` 生成。可设 `channels.extra.uuid`。其它服务器只需在 `reconcile.managed-channels` 改用映射，例如 `{default: "", extra: "b8c72f14-8cab-45c5-b55a-c40d2e014410"}`。空串沿用本地配置或确定性 UUID。全网同名通道应使用相同 UUID，不同 ID 不得共用 UUID。
+- `/rps reload` 校验配置后增删通道。ID、UUID、策略或地址无效时保留原配置。下线会撤掉原 UUID，清空来源会关闭该通道下载并撤包。普通命令面向 `default`，玩家可用 `/rps push @extra` 重新加载附加包。
+- 通道之间独立发布，`priority` 只控制同一通道内的合并顺序。需要确定覆盖次序的来源应放在一起。
+
 ### provider
 
 | 键 | 默认 | 说明 |
@@ -193,6 +217,9 @@ community:
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
+| `merge.protect-paths` | `[]` | 按 ZIP 路径匹配整文件竞争，`*` 可跨目录。示例 `["assets/*/items/*.json", "assets/*/models/*.json"]` |
+| `merge.protected-conflict` | `warn` | `warn` 报出路径和来源后继续原有策略，`error` 在覆盖前拒绝。相同内容仍去重 |
+| `merge.target-format` | 未设置 | 如 `97`，校验每个来源与产物的 `pack.mcmeta` 都覆盖指定主版本。缺失或不兼容时拒绝发布 |
 | `merge.policy` | `override` | 路径冲突策略：`override` / `strict` / `first` |
 | `merge.rust.binary` | `bin/rps-pack` | 合并器路径；留空或不存在时用 jar 内置的那份 |
 | `merge.rust.timeout-ms` | `60000` | 单次合并超时，最小 5000 |
@@ -254,7 +281,7 @@ community:
 普通推送会跳过已加载同一 SHA-1 的玩家，退服立即释放窗口，在途超过 120 秒记为失败；
 `push.mode: force` 与手动全体推送保留目标 SHA-1，不跳过已加载玩家。`/rps push <玩家>` 单人推送仍直接发包。
 
-开启 `delivery.watermark.mode: comment` 后，所有推送路径都先解析出该玩家的变体地址再下发，基础路径返回 404；关闭时走原来的单包地址，字节与开销都不变。
+开启 `delivery.watermark.mode: comment` 后，所有推送路径都先解析出该玩家的变体地址再下发，基础路径返回 404；关闭时走各通道摘要地址，字节与开销都不变。
 
 ### `provider.required` 的作用范围
 
@@ -302,7 +329,7 @@ community:
 package moe.nekomc.resourcepack.api;
 
 public interface PackSource {
-    String id();                            // 全局唯一，建议 "插件名/用途"
+    String id();                            // 通道内唯一，建议 "插件名/用途"
     java.nio.file.Path file();              // 每次构建时读取的 zip
     int priority();                         // 越大越靠上层
     default boolean enabled() { return true; }
@@ -343,9 +370,9 @@ service.register(source);
 - `register`、`unregister`、`invalidate` 和 `rebuild(false)` 静默重建。`rebuild(true)` 或 `forcePush=true` 按 `push.mode` 处理内容变化。同轮请求只要有一个要求公告就会启用公告。
 - 最后一个有效来源移除后，服务切入空态并向在线玩家撤回该通道的包，即使关闭公告也会撤回。
 - 只合并本地 zip；远程 URL 请先下载到本地再注册。
-- 你的 zip 可以不带 `pack.mcmeta`：没有就视为不限制 `pack_format`，条目照常合入。
+- 未启用 `merge.target-format` 时，zip 可以不带 `pack.mcmeta`：没有就视为不限制 `pack_format`，条目照常合入。
   带了则参与格式交集计算。命名空间放 `assets/<你的命名空间>/`，避免与他人撞车。
-- 不要自己调用 `Player#setResourcePack`，也不要另开推送通道；客户端只保留一个包。
+- 通过 `service.channel("extra")` 获取 `moe.nekomc.resourcepack.api.PackChannel`。`channelIds()` 返回不可变快照，非法、未配置或禁用的 ID 抛出 `IllegalArgumentException`。旧调用仍操作 `default`。
 
 不写代码的接入方式、目录打包、远程 URL、冲突处理，见 [docs/integration.md](docs/integration.md)。
 
@@ -396,15 +423,15 @@ public final class PackListener implements Listener {
 
 以 `BuildResult.ok()` 判断发布是否成功。异步构建在内置 HTTP 切换后完成，合并失败时保留上一次发布的快照并填写 `error`。撤回时即使状态写盘失败也会封闭内置下载，调用方应在排除故障后重试。
 `revision()` 每次发布递增，缓存命中时保持不变。`version()` 只在内容变化时递增。
-`channel()` 当前为 `default`，`packUuid()` 由通道名确定，`includedSources()` 是来源 ID 到实际 SHA-1 的只读映射。
+`BuildResult` 和 Paper 的 `PackStatusEvent` 都提供 `channel()` 与 `packUuid()`，`includedSources()` 是来源 ID 到实际 SHA-1 的只读映射。
 `empty()` 表示已发布空态，地址和摘要为空串、条目数和字节数为零，来源映射为空。
-客户端回执只包含通道 UUID 和状态。同一连接每次只推一个包，期间的重推和撤包只保留最新请求。
+客户端回执只包含通道 UUID 和状态。同一连接上每个通道分别等待自己的回执，期间的重推和撤包只保留最新请求。
 旧包返回终态后，服务忽略旧结果，撤回旧包并执行最新请求。等待超过 240 tick（正常约 12 秒）时，
 必装模式会提示玩家重连并断开连接，可选模式会继续执行最新请求。
 `PackStatusEvent` 不参与取消，描述的是客户端已经返回的回执。
 
 下游插件需要编译期依赖时，直接用插件 jar 即可：`moe.nekomc.resourcepack.api` 下的接口、
-record 与事件（`ResourcePackService`、`BuildResult`、`PackStatus`、`PackStatusEvent`、`PackSource`）
+record 与事件（`ResourcePackService`、`PackChannel`、`BuildResult`、`PackStatus`、`PackStatusEvent`、`PackSource`）
 都已经打进插件本体，不再单独发行 API jar。
 
 ~~~kotlin
@@ -446,7 +473,7 @@ Minecraft 原版协议没有资源包增量下载：客户端只会对整包发�
 ## 内置下发
 
 - `PackHttpServer` 提供当前摘要路径、兼容路径或按玩家变体路径，支持 `ETag` 与 `304 Not Modified`；
-  摘要地址可缓存一年。切版后旧摘要地址、空态下所有下载地址均在源站返回 404，已下载或已缓存的副本无法远程收回。非 GET/HEAD 返回 405。开启水印后基础路径也返回 404，只发变体。下载占槽受 `delivery.http.max-concurrent` 约束，
+  摘要地址可缓存一年。切版后旧摘要地址、空态下该通道的下载地址均在源站返回 404，已下载或已缓存的副本无法远程收回。非 GET/HEAD 返回 405。开启水印后基础路径也返回 404，只发变体。下载占槽受 `delivery.http.max-concurrent` 约束，
   线程池窗口与有界队列分离，超载直接拒绝连接而不是无限排队。
 - `PackPusher` 监听 `PlayerJoinEvent`，按 `delivery.join-delay-ticks` 在该玩家的
   Folia 实体调度器上使用与 Fabric 一致的稳定通道 UUID 推送资源包。
@@ -518,8 +545,8 @@ packs/
   ~~~text
   plugins/ResourcePackService/community/
   ├── manifest.json
-  ├── companion-base.zip
-  ├── bettermodel-base.zip
+  ├── additional.zip
+  ├── base.zip
   └── ...
   ~~~
 

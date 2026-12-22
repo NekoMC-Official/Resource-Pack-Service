@@ -7,7 +7,7 @@
 
 **目标**
 
-- 多个插件各自产出资源包时，服务端只下发**一份**合成包。
+- 多个插件各自产出资源包时，每个启用的非空通道各下发一份合成包。
 - 来源可以来自配置、插件 API、或任意已落盘的 zip；不要求对方改推送逻辑。
 - 合成结果确定性可复现，内容不变就不让玩家重下。
 - 服务自己完成 HTTP 下载出口与进服推送，不依赖其它插件。
@@ -16,9 +16,9 @@
 **非目标**
 
 - 不做客户端 mod，不做协议层增量下载（原版协议不支持）。
-- 不做按玩家分组的多套资源包；Minecraft 一个连接只有一个服务端包。
+- 通道按服务器配置，不根据玩家分组自动选择。
 - 不接管其它插件的私有推送；只通过 `/rps check` 报告疑似冲突。
-- 不提供公网鉴权、限速、CDN 同步；这些交给反向代理或对象存储。
+- 不提供公网鉴权、CDN 同步；这些交给反向代理或对象存储。
 
 ## 2. 分层与依赖方向
 
@@ -83,7 +83,11 @@ public interface PackSource {
     default String version() { return ""; }
 }
 
-public interface ResourcePackService {
+public interface ResourcePackService extends PackChannel {
+    PackChannel channel(String channelId);
+    Set<String> channelIds();
+    boolean batch(List<PackSource> upserts, Set<String> removals);
+    CompletableFuture<BuildResult> batchAndRebuildAsync(List<PackSource> upserts, Set<String> removals, boolean forcePush);
     boolean register(PackSource source);
     boolean unregister(String id);
     Set<String> sourceIds();
@@ -104,12 +108,13 @@ public interface ResourcePackService {
 
 public record BuildResult(
         boolean ok, String sha1, long version, String url,
-        int entryCount, long bytes, String error) {}
+        int entryCount, long bytes, String error, long revision, boolean empty,
+        Map<String, String> includedSources, String channel, UUID packUuid) {}
 
 public enum PackStatus { UNKNOWN, PENDING, LOADED, DECLINED, FAILED, INVALID_URL }
 
 public final class PackStatusEvent extends Event {
-    UUID playerId(); PackStatus status(); String sha1();
+    UUID playerId(); PackStatus status(); String sha1(); String channel(); UUID packUuid();
 }
 ```
 
@@ -118,6 +123,8 @@ public final class PackStatusEvent extends Event {
 ```java
 ResourcePackService service = Bukkit.getServicesManager().load(ResourcePackService.class);
 ```
+
+`ResourcePackService` 的无通道调用使用 `default`。每个 `PackChannel` 暴露 `id()`、`packUuid()`、`revision()` 与同一组来源、发布和交付操作。`BuildResult` 保留七参和十参构造器，`PackStatusEvent` 保留三参构造器。
 
 行为约定：
 
@@ -133,7 +140,7 @@ ResourcePackService service = Bukkit.getServicesManager().load(ResourcePackServi
 | `invalidate` | 来源 id 为空或未登记时无操作；否则触发一次异步重建，用于插件重写了本地 zip |
 | 配置来源与 API 来源同 id | API 来源覆盖配置来源 |
 | `rebuildAsync` | Java 不能只按返回类型重载 `rebuild(boolean)`，异步版另起名；同刻只跑一次，重复请求合并到下一轮，future 在该轮结束时完成 |
-| `snapshot` | `sha1` 与客户端实际下载的 `merged.zip` 逐字节一致，`url` 是带版本参数的完整可 GET 地址；失败时保留上一次成功字段并带 `error` |
+| `snapshot` | `sha1` 对应通道产物，`url` 指向 `/packs/<channelId>/<sha1>.zip`，水印模式另签发玩家变体；失败时保留上一次成功字段并带 `error` |
 | `status` / `hashOf` | 未知或已离线玩家返回 `UNKNOWN` / `null`，不返回 null 状态；数据与 `/rps rejected` 共用同一份内存表 |
 | `lastError` | 最近一次构建失败原因；成功或尚未构建为 `null` |
 | `PackStatusEvent` | 在该玩家的 Folia 实体调度器触发，不参与取消；客户端回执已经发生后才发 |
@@ -189,15 +196,17 @@ API 来源在 `/rps reload` 后由 `RegisteredSources.reapply` 重新投回新�
 单条 120 字符；`/rps conflicts` 默认只展示高严重度，`all` 展示全部，报告同时写入
 `conflicts.json`。
 
+`merge.protect-paths` 只对内容不同的整文件竞争生效，星号可跨目录。`merge.protected-conflict` 为 `warn` 时记录路径与来源后执行原策略，为 `error` 时终止本轮。两种进程模式传递相同的 `protect_paths`、`protected_conflict` 与 `target_format` 字段。
+
 ### 5.3 pack.mcmeta
 
 所有来源的 `pack.mcmeta` 都丢弃，由 rps-pack 重建：
 
 - `pack_format`：取所有来源声明范围的交集；交集为空则构建失败；
-- `supported_formats`：保留为交集区间；
+- `min_format` 和 `max_format` 写入交集边界，下界小于 65 时也写 `supported_formats`；
 - `description`：取 `merge.description`。
 
-来源可以不带 `pack.mcmeta`，视为不限制格式；只有所有来源都不带且请求里
+配置 `merge.target-format` 后，每个来源和输出的元数据都必须覆盖该主版本，指定的 `pack_format` 也须在交集内。未配置时来源可以不带 `pack.mcmeta`，视为不限制格式；只有所有来源都不带且请求里
 `format=0` 时才失败，并要求显式指定 `merge.pack-format`。
 
 ### 5.4 确定性与安全
@@ -211,21 +220,20 @@ API 来源在 `/rps reload` 后由 `RegisteredSources.reapply` 重新投回新�
 
 ## 6. 构建与换代
 
-`PackPublisher` 在异步调度器上运行，同一时刻只允许一次构建（`AtomicBoolean`）：
+`ChannelManager` 统一装配两端的通道表。每个 `ChannelRuntime` 独立持有来源表、服务句柄、状态文件、发布器、回执与推送队列。默认通道沿用原状态文件，其它通道写入 `channels/<id>/state.json`。重载先校验配置和 UUID，配置未变的通道继续使用现有实例。下线时取消监听与推送、摘除路由并撤回在线玩家的旧 UUID。
+
+`PackPublisher` 合并同通道重复请求，跨实例串行写入。发布顺序如下。
 
 ```text
-registry.ordered()
-  → 检查来源文件存在
-  → rps-pack merge --request - --output merged.staging.zip
-  → 校验大小、算 sha1
-  → Files.move(staging, merged.zip, REPLACE_EXISTING)
-  → StateStore.commit(sha1) 决定世代号是否递增
-  → EntryManifest.rotateAndWrite()
-  → ConflictReport.write(conflicts.json)
-  → 生成 url（base + ?v=世代号）
-  → PackSnapshot 原子替换
-  → 若内容变化，按 push.mode 通知
+按优先级快照来源并校验声明的 SHA-1
+  → 合并到临时文件，校验大小和摘要
+  → 写入 packs/<channelId>/<sha1>.zip 并准备下载路由
+  → 更新兼容文件并提交世代号与修订号
+  → 激活路由并替换 PackSnapshot
+  → 按通道策略公告、清理过期摘要并写入差异报告
 ```
+
+没有有效来源时发布合法空态，先封闭本通道下载并撤包，再更新状态文件。即使状态写入失败也不会重新开放已撤回的资源。
 
 失败分支：
 
@@ -241,14 +249,14 @@ registry.ordered()
 
 `PackHttpServer` 用 JDK `com.sun.net.httpserver.HttpServer`：
 
-- 只服务配置的固定路径，其它路径 404；
+- 按通道与当前 SHA-1 精确选路，默认通道另有兼容路径。空态和过期摘要返回 404；
 - 只接受 GET/HEAD，其它方法 405；
 - 用文件 sha1 生成强 ETag，支持 `If-None-Match` 返回 304；
-- 8 个守护线程处理并发下载；
+- 各通道共用有界线程池、并发窗口和带宽限制；
 - `port=0` 时由系统分配，启动日志与实际 URL 使用真实端口；
-- 文件还不存在时返回 404，等构建完成后再可下载。
+- 默认通道冷启动尚未发布时通常返回 503。
 
-`delivery.http.public-url` 非空时，推送地址完全以它为准；此时可以关闭内置 HTTP，
+`delivery.http.public-url` 非空时，保留代理前缀和查询串并拼接摘要路径；此时可以关闭内置 HTTP，
 把文件同步到 CDN 或对象存储。
 
 ### 7.2 推送
@@ -256,19 +264,19 @@ registry.ordered()
 `PackPusher`：
 
 - 监听 `PlayerJoinEvent`，延迟 `delivery.join-delay-ticks` 后在玩家的
-  Folia 实体调度器上调用 `setResourcePack`；
-- sha1 为空时使用 3 参重载，非空时使用带 sha1 的 4 参版本；
+  Folia 实体调度器上调用 `addResourcePack`；
+- 按通道 UUID 追加资源包，撤回只移除对应 UUID；
 - 监听 `PlayerResourcePackStatusEvent`，记录加载成功、拒绝、下载失败、无效地址；
 - `provider.required=true` 且客户端拒绝时，在玩家调度器上断开；
 - 是否把“必需”标记随包发出去由 `provider.announce-required` 决定（未配置时跟随 `required`）：
-  取 `true` 时 `PackPusher` 把 `needed=true` 传给 `setResourcePack`，客户端即使档位为「已禁用」
+  取 `true` 时 `PackPusher` 把 `needed=true` 传给 `addResourcePack`，客户端即使档位为「已禁用」
   也会弹必装框（Proceed / Disconnect），拒绝时客户端会先用自己的文案断开、`reject-message` 只作兜底；
   取 `false` 时客户端一律当可选包，客户端弹窗文案始终是“建议/可选”；
 - 内容变化后：`none` 不动作，`notify` 发可点击提示，`force` 排队重推所有在线玩家；
   批量推送统一进 `FanoutController` 的队列（进服与广播两条，按就绪时间取，单 tick ≤200），
-  普通推送跳过已在途或已加载同一 SHA-1 的玩家，`force` 与手动全体推送传空 SHA-1 不跳过；窗口在 `ramp` 开启且上限 ≥8 时从 8 起步，否则直接用上限，按失败率升降，上限 `delivery.fanout.max-concurrent`。
+  普通推送跳过已在途或已加载同一 SHA-1 的玩家，`force` 与手动全体推送跳过已加载去重；窗口在 `ramp` 开启且上限 ≥8 时从 8 起步，否则直接用上限，按失败率升降，上限 `delivery.fanout.max-concurrent`。
 
-客户端只保留最后收到的包；同一时刻只允许本插件推送，是部署前提。
+进服时两端都调用 `ChannelManager.join`，推送每个已就绪通道并从 `reconcile.managed-channels` 中减去它的 UUID。剩余 UUID 逐个撤包。首轮发布较晚时会补推给仍在线的玩家。
 
 ## 8. 权限
 
@@ -328,7 +336,7 @@ registry.ordered()
    以及压缩体积。`/rps diff` 用于判断变更是否值得全服重下。
 2. **端口暴露**：内置 HTTP 默认监听 `0.0.0.0`，需要防火墙只放行游戏入口；
    公网部署建议反代 + HTTPS。
-3. **单包限制**：无法按玩家给不同资源包；需要分组时只能拆分服务器或改用客户端 mod。
+3. **覆盖顺序**：跨通道独立推送，需按优先级覆盖的来源应归入同一通道。
 4. **平台绑定**：jar 内置的是构建机平台的合并器；Linux 服务端请用 Linux CI 产物。
 5. **插件冲突**：别的插件直接 `setResourcePack` 时无法仲裁，只能靠 `/rps check` 发现并关掉对方。
 6. **max-bytes 是构建期闸门**：超限时保留上一版，不会截断或拆分。

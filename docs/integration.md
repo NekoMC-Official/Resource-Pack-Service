@@ -1,9 +1,9 @@
 # 接入方式
 
 本服务只认一件事：**一个本地 zip 文件**。谁产出、怎么产出、什么时候更新都不限制；
-服务负责把它和其它来源合成一份，再统一下发。
+服务按通道合并这些来源，每个通道独立下发。
 
-下面按“改动量从大到小”列四种接入方式。选一种即可，不要同时用两种往同一个客户端发包。
+下面按“改动量从大到小”列五种接入方式。选一种即可，不要同时用两种往同一个客户端发包。
 
 ## 数据流
 
@@ -14,14 +14,35 @@ flowchart LR
     P3[config.yml<br/>sources] --> R
     P4[远程 URL<br/>先下载] --> R
     R --> M[合并 rps-pack]
-    M --> Z[merged.zip]
+    M --> Z["/packs/&lt;channelId&gt;/&lt;sha1&gt;.zip"]
     Z --> H[内置 HTTP]
     Z --> S[进服推送]
     H --> C[客户端]
     S --> C
 ```
 
-无论哪条路，最终只有本服务调用 `setResourcePack`。客户端一个连接只保留一个服务端包。
+## 选择通道
+
+通过 `ResourcePackService` 的原方法操作 `default`。需要独立更新和撤回的资源先在 `channels.<id>` 启用，再获取对应句柄。
+
+```java
+import moe.nekomc.resourcepack.api.PackChannel;
+
+// service 为 ResourcePackService，source 为 PackSource
+PackChannel extra = service.channel("extra");
+extra.batchAndRebuildAsync(java.util.List.of(source), java.util.Set.of(), true)
+     .thenAccept(result -> {
+         if (result.ok() && !result.empty()) {
+             System.out.println(result.channel() + " " + result.packUuid() + " " + result.url());
+         }
+     });
+```
+
+`channelIds()` 返回当前启用 ID 的不可变快照。`channel(id)` 对非法、未配置、已停用的 ID 抛出 `IllegalArgumentException`。同名通道重载保留动态登记，停用后重新启用应重新获取句柄并登记。每个通道分别提供来源批处理、同步快照、异步重建、`revision()`、`version()`、`status(player)`、`hashOf(player)` 与 `push(player, force)`。
+
+Paper 的 `PackStatusEvent` 增加 `channel()` 和 `packUuid()`。监听器应按 UUID 过滤事件，旧三参构造器使用 `default` 和它的确定性 UUID。配置覆写时以实际事件字段为准。
+
+跨服网络可配置 `reconcile.managed-channels: [default, extra]`。未启用 `extra` 的子服也能按同一 UUID 撤回它。自定义 UUID 的映射和配置继承规则见 [README](../README.md#通道和跨服撤包)。
 
 ## 方式一：插件实现 PackSource（推荐）
 
@@ -60,7 +81,7 @@ public final class CosmeticsPack implements PackSource {
 }
 ```
 
-- `id` 全局唯一，建议 `插件名/用途`。和配置里的来源同 id 时，你注册的会覆盖配置。
+- `id` 通道内唯一，建议 `插件名/用途`。和配置里的来源同 id 时，你注册的会覆盖配置。
 - `file` 每次构建时读取。文件不存在会让这次构建失败并保留上一版，不会发空包。
 - `priority` 越大越靠上层；同路径冲突时上层赢。
 - `sha1` 默认 null，由服务计算；只有你自己缓存了哈希且能保证一致时才覆盖。
@@ -145,11 +166,11 @@ service.register(new CosmeticsPack(zip));
 
 ```yaml
 sources:
-  - id: "bettermodel/base"
+  - id: "base"
     enabled: true
-    path: "plugins/BetterModel/build.zip"
+    path: "packs/base.zip"
     priority: -100
-    namespaces: ["bettermodel"]
+    namespaces: ["example"]
 
   - id: "community/seasonal"
     enabled: true
@@ -168,7 +189,7 @@ sources:
 ```
 
 `path` 相对服务端根目录。文件不存在时构建失败并保留上一版；`/rps status` 会显示原因。
-如果对方插件会重写这个 zip（例如 `/bettermodel reload` 重建 `build.zip`），
+如果对方插件会重写这个 zip，
 可以开启 `watch` 让服务轮询 mtime，或在对方重写后执行 `/rps build`。
 
 ## 方式四：只有远程 URL
@@ -199,14 +220,7 @@ curl -fL --retry 3 -o plugins/Resource\ Pack\ Service/remote.zip \
 
 ## Fabric 服务端
 
-Fabric 版与 Paper 版共用同一套内核（`:core`），但**没有对外注册入口**：`ResourcePackService` 在 Paper 侧通过
-`ServicesManager` 注册（`paper/src/main/java/moe/nekomc/resourcepack/ResourcePackServicePlugin.java:151`），
-Fabric 没有等价机制，`FabricPlatform` 只在内部装配来源。
-
-因此 Fabric 服务端上，给本服务供包只能用 `config/resource-pack-service/config.yml` 的 `sources`（即「方式三」），
-不能在代码里 `register`。要在 Fabric 上补同等 API，需要在 `RpsFabricMod` 里加自定义事件或暴露 mod 级入口，目前没有做。
-
-两个版本的 jar 都内置 `moe.nekomc.resourcepack.api`，编译期依赖任选其一即可；只有 Paper 运行期能通过 `ServicesManager` 取到实现。
+Fabric 启动完成后可通过 `moe.nekomc.resourcepack.fabric.RpsFabricMod.platform().service()` 取得同一套 API。配置文件为 `config/resource-pack-service/config.yml`。Paper 通过 `ServicesManager` 取得实现。两端按通道 UUID 路由回执，Fabric 通过通道 API 查询玩家状态。
 
 ## 选型表
 
@@ -231,6 +245,19 @@ Fabric 没有等价机制，`FabricPlatform` 只在内部装配来源。
 | `strict` | 构建失败，报告冲突路径与来源 |
 
 `/rps list` 看优先级，`/rps status` 看最近一次构建的冲突摘要，`/rps diff` 看条目变化。
+
+### 保护整文件和目标格式
+
+```yaml
+merge:
+  protect-paths: ["assets/*/items/*.json", "assets/*/models/*.json"]
+  protected-conflict: error
+  target-format: 97
+```
+
+`*` 可跨子目录。相同内容先去重，正常的 JSON 语义合并继续执行。不同来源竞争同一受保护整文件时，`error` 拒绝，`warn` 报警后继续原策略，`strict` 仍可拒绝。规则只检查同一通道内的来源。
+
+`target-format` 是可选的主版本检查。按 `min_format` / `max_format`、`supported_formats`、`pack_format` 的顺序解析每个来源，检查交集生成的产物。启用后缺少元数据也会失败，`merge.pack-format` 不能绕过检查。使用外部合并器时需同步升级，旧程序无法确认校验会导致发布失败。
 
 ### 命名空间冲突
 
