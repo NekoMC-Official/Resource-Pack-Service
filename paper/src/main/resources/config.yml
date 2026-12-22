@@ -1,6 +1,7 @@
 # 资源包服务配置
 provider:
-  # 服务端强制策略：true 时玩家拒绝资源包（DECLINED）会按 reject-message 断开。
+  # 服务端强制策略：true 时玩家拒绝、下载或加载失败、地址无效会按 reject-message 断开。
+  # 等待旧包结束以切换或撤包超过 240 tick 时，必装模式会断开并提示重连。
   # 它不改变客户端弹什么框：客户端是否弹窗由玩家在该服务器条目的
   # 「Server Resource Packs」（提示 / 已启用 / 已禁用）决定。档位为「已禁用」且
   # announce-required=false 时，客户端不弹窗、静默回 DECLINED，然后被这里断开。
@@ -35,6 +36,10 @@ merge:
 output:
   dir: "merged"
 
+startup:
+  # 设为 true 时允许首次合成前通过兼容路径下载磁盘上的旧包
+  serve-before-ready: false
+
 # 本插件自己的下发通道，不依赖其它插件
 delivery:
   # 玩家进服后延迟多少 tick 推送，1 表示下一 tick
@@ -61,7 +66,7 @@ delivery:
     max-concurrent: 64
     # 出口全局限速（KB/s，0-10000000，0 表示不限）；多人同时下载时按带宽封顶
     egress-kbps: 0
-    # 公网地址；填了就以它为准，适合放在反向代理后面
+    # 公网地址，可填目录或兼容路径，反向代理还需转发 /packs/ 下的摘要地址
     public-url: ""
     # 每玩家水印变体路径：仅在 delivery.watermark.mode=comment 时生效
     variant-path: /pack/v/

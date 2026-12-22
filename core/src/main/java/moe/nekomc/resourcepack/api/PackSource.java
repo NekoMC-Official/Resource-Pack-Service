@@ -31,7 +31,7 @@ public interface PackSource {
         return true;
     }
 
-    /** 声明的 sha1，可为 null；非 null 时必须与文件实际 sha1 一致。 */
+    /** 声明的 sha1，null 或空白时自动计算，其他值必须与文件实际 sha1 一致。 */
     default String sha1() {
         return null;
     }

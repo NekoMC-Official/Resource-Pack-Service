@@ -1,5 +1,6 @@
 package moe.nekomc.resourcepack.api;
 
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -32,6 +33,17 @@ public interface ResourcePackService {
      * 不需要先 unregister 再 register。</p>
      */
     void invalidate(String id);
+
+    /** 原子更新动态来源并排程一次静默重建。重复或同时增删的 id 无效，整批拒绝。 */
+    default boolean batch(List<PackSource> upserts, Set<String> removals) {
+        throw new UnsupportedOperationException("当前实现不支持原子批处理");
+    }
+
+    /** 原子更新后等待覆盖本次更新的发布。forcePush 为 true 时按 push.mode 公告变化。 */
+    default CompletableFuture<BuildResult> batchAndRebuildAsync(
+            List<PackSource> upserts, Set<String> removals, boolean forcePush) {
+        throw new UnsupportedOperationException("当前实现不支持原子批处理");
+    }
 
     /** 当前通过本接口登记的来源 id。 */
     Set<String> sourceIds();
@@ -71,7 +83,7 @@ public interface ResourcePackService {
 
     /**
      * 当前快照。{@code sha1} 与客户端实际下载的 merged.zip 逐字节一致；{@code url} 是
-     * 带版本参数的完整可 GET 地址。失败时保留上一次成功构建的字段，并带上 {@code error}。
+     * 包含通道和内容摘要的地址，空态为空串。失败时保留上一次成功构建的字段，并带上 {@code error}。
      */
     default BuildResult snapshot() {
         String hash = sha1();
@@ -110,10 +122,7 @@ public interface ResourcePackService {
      * 向指定在线玩家重推，返回排程的推送数（0 表示没有地址或玩家不在线）。
      *
      * <p><b>force 语义：</b>服务端不按 SHA-1 去重，{@code force=false} 也会调用
-     * {@code setResourcePack}，客户端可命中本地缓存而不弹确认框；{@code force=true} 会把
-     * 包标记为必需，客户端必须处理。{@code provider.required=true} 时，即使
-     * {@code force=false} 也会标记为必需。两条路径都可能出现客户端确认框，
-     * “必需”只影响能否拒绝，不等于跳过提示。</p>
+     * {@code setResourcePack}。客户端必装提示由 provider.announce-required 控制，拒绝策略由 provider.required 控制。</p>
      */
     int push(UUID player, boolean force);
 }

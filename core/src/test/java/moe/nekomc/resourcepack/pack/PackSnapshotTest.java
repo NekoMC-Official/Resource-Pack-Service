@@ -4,9 +4,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import moe.nekomc.resourcepack.api.BuildResult;
 import org.junit.jupiter.api.Test;
 
 class PackSnapshotTest {
+
+    @Test
+    void nullSourceMapsNormalizeToEmpty() {
+        var snapshot = new PackSnapshot("url", "sha", 1, 2L, 1, "", "", "", 1L, null);
+        var result = new BuildResult(true, "sha", 1L, "url", 1, 2L, null, 1L, false, null);
+        assertTrue(snapshot.includedSources().isEmpty());
+        assertTrue(result.includedSources().isEmpty());
+    }
 
     @Test
     void failedKeepsPreviousBuildFields() {

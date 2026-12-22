@@ -1,7 +1,9 @@
 package moe.nekomc.resourcepack.fabric;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -16,12 +18,13 @@ import net.minecraft.server.MinecraftServer;
 /**
  * 用服务端 tick 驱动的调度器。
  *
- * <p>Fabric 没有 Bukkit 的 asyncScheduler，这里自己按毫秒记账：每次 tick 扫一遍到期任务，
+ * <p>主线程回调按 tick 计数。异步任务按毫秒记账，每次 tick 扫一遍到期任务，
  * 真正的工作丢到固定大小的守护线程池，避免拖慢主线程。计时用 {@link System#nanoTime()}
  * （单调，不受系统时钟回拨影响），精度等于一个 tick。</p>
  */
 public final class TickScheduler implements Scheduler {
-    private static final long TICK_MILLIS = 50L;
+    private final Map<Long, List<Runnable>> serverTasks = new HashMap<>();
+    private long serverTick;
 
     private final CopyOnWriteArrayList<Task> tasks = new CopyOnWriteArrayList<>();
     private final ExecutorService executor;
@@ -65,11 +68,33 @@ public final class TickScheduler implements Scheduler {
         return entry;
     }
 
-    /** 每个服务端 tick 调用一次；到期的任务在异步线程执行。 */
+    /** 按实际服务端 tick 延迟，低 TPS 时不折算为墙钟时间。 */
+    void runOnServerLater(Runnable task, int ticks) {
+        synchronized (serverTasks) {
+            if (executor.isShutdown()) return;
+            long due = serverTick + Math.max(1, ticks);
+            serverTasks.computeIfAbsent(due, ignored -> new ArrayList<>()).add(task);
+        }
+    }
+
+    /** 每个服务端 tick 调用一次，先在主线程运行到期回调，再派发异步任务。 */
     public void tick() {
         if (executor.isShutdown()) {
             // shutdown() 之后的最后一拍不该把 RejectedExecutionException 抛到服务端线程
             return;
+        }
+        List<Runnable> ready;
+        synchronized (serverTasks) {
+            ready = serverTasks.remove(++serverTick);
+        }
+        if (ready != null) {
+            for (Runnable task : ready) {
+                try {
+                    task.run();
+                } catch (Throwable error) {
+                    logger.log(Level.WARNING, "[ResourcePackService] 延迟任务执行失败", error);
+                }
+            }
         }
         if (tasks.isEmpty()) {
             return;
@@ -121,6 +146,9 @@ public final class TickScheduler implements Scheduler {
         }
         tasks.clear();
         executor.shutdownNow();
+        synchronized (serverTasks) {
+            serverTasks.clear();
+        }
     }
 
     /** 一个排程条目。 */

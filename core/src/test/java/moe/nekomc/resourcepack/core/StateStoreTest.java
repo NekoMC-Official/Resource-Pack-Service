@@ -54,4 +54,32 @@ class StateStoreTest {
         assertEquals(0, store.generation());
         assertEquals("", store.lastSha1());
     }
+
+    @Test
+    void unreadableAndPartiallyValidFilesFallBackToZero() throws IOException {
+        Path file = temp.resolve("state.json");
+        Files.createDirectory(file);
+        assertEquals(0L, new StateStore(file).revision());
+        Files.delete(file);
+        Files.writeString(file, "{\"generation\":9,\"revision\":\"bad\",\"sha1\":\"old\"}");
+        StateStore broken = new StateStore(file);
+        assertEquals(0, broken.generation());
+        assertEquals(0L, broken.revision());
+        assertEquals("", broken.lastSha1());
+    }
+
+    @Test
+    void revisionIsDurableEvenWhenTheContentIsUnchanged() throws IOException {
+        Path file = temp.resolve("state.json");
+        StateStore state = new StateStore(file);
+        assertTrue(state.commit("", "first"));
+        assertFalse(state.commit("", "second"));
+        assertEquals(2L, new StateStore(file).revision());
+        Files.delete(temp.resolve(".rps-staging"));
+        Files.createFile(temp.resolve(".rps-staging"));
+        org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () -> state.commit("bad", "third"));
+        assertEquals(2L, state.revision());
+        assertEquals("", state.lastSha1());
+        assertEquals(2L, new StateStore(file).revision());
+    }
 }

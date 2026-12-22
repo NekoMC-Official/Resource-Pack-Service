@@ -21,6 +21,7 @@ import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
+import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
 import moe.nekomc.resourcepack.delivery.WatermarkService;
 import moe.nekomc.resourcepack.pack.CommunityUpdater;
@@ -57,10 +58,11 @@ public final class FabricPlatform implements PackHost, CommandHost {
     private volatile MinecraftServer server;
     private volatile RpsConfig config;
     private volatile EngineConfig engineConfig;
-    private volatile StateStore stateStore;
-    private volatile SourceRegistry registry = new SourceRegistry();
+    private final StateStore stateStore;
+    private final SourceRegistry registry = new SourceRegistry();
     private volatile PackPublisher publisher;
     private volatile FabricPackDelivery delivery;
+    private final PackReceipts receipts = new PackReceipts();
     private volatile PackHttpServer http;
     private volatile SourceWatcher watcher;
     private volatile CommunityUpdater communityUpdater;
@@ -195,16 +197,6 @@ public final class FabricPlatform implements PackHost, CommandHost {
         // 先把新配置全部读完再落字段：任何一步抛错都不会污染正在生效的旧配置。
         RpsConfig nextConfig = RpsConfig.load(holder.source(), serverRoot, dataFolder.resolve("community"));
         EngineConfig nextEngine = EngineConfig.load(holder.source(), dataFolder);
-        StateStore nextState = new StateStore(dataFolder.resolve("state.json"));
-        SourceRegistry nextRegistry = new SourceRegistry();
-        for (ZipSource source : nextConfig.sources()) {
-            nextRegistry.put(source);
-        }
-        this.config = nextConfig;
-        this.engineConfig = nextEngine;
-        this.stateStore = nextState;
-        this.registry = nextRegistry;
-
         PackPublisher previous = this.publisher;
         this.publisher = null;
         if (previous != null) {
@@ -213,6 +205,9 @@ public final class FabricPlatform implements PackHost, CommandHost {
         stopDelivery();
         stopRemote();
 
+        this.config = nextConfig;
+        this.engineConfig = nextEngine;
+        registry.replaceConfig(nextConfig.sources());
         PackPublisher fresh = new PackPublisher(this);
         this.publisher = fresh;
         // 配置已生效，后面的每一步都不该把整次 reload 判成失败：单个通道起不来只降级，
@@ -295,7 +290,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
                     snapshot.deliveryHttpPort(),
                     snapshot.deliveryHttpPath(),
                     snapshot.deliveryHttpMaxConcurrent(),
-                    snapshot.deliveryHttpEgressKbps() * 1024L);
+                    snapshot.deliveryHttpEgressKbps() * 1024L, snapshot.serveBeforeReady());
                 next.start();
             } catch (Exception error) {
                 // 端口越界抛的是 IllegalArgumentException，不只 IOException。
@@ -322,6 +317,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
         FabricPackDelivery created = new FabricPackDelivery(
             this,
             next,
+            receipts,
             snapshot.deliveryJoinDelayTicks(),
             snapshot.deliveryStatusFeedback(),
             snapshot.required(),
@@ -573,7 +569,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
 
     /** 若干 tick 后回主线程执行。 */
     public void runOnServerLater(Runnable task, int ticks) {
-        scheduler.runAsyncTimer(Math.max(1, ticks) * 50L, 0L, () -> runOnServer(task));
+        scheduler.runOnServerLater(task, ticks);
     }
 
     public ServerPlayer player(UUID id) {

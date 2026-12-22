@@ -160,7 +160,12 @@ class RpsCommand(private val plugin: CommandHost) {
     }
 
     private fun reload(sender: CommandSenderRef) {
-        plugin.reload()
+        try {
+            plugin.reload()
+        } catch (error: IllegalArgumentException) {
+            sender.sendMessage(PackMessages.error("配置重载失败：" + (error.message ?: "配置参数无效")))
+            return
+        }
         sender.sendMessage(PackMessages.ok("配置已重载，正在重新合成"))
     }
 
@@ -170,12 +175,17 @@ class RpsCommand(private val plugin: CommandHost) {
             sender.sendMessage(PackMessages.error("下发器还没就绪"))
             return
         }
+        val publisher = plugin.publisher()
+        val sha1 = publisher?.snapshot()?.sha1().orEmpty()
+        if (sha1.isBlank()) {
+            sender.sendMessage(PackMessages.warn("当前没有可推送的资源包"))
+            return
+        }
         val force = args.any { it.equals("force", ignoreCase = true) }
         val name = args.drop(1).firstOrNull { !it.equals("force", ignoreCase = true) }
         if (name == null) {
             val self = sender.playerId
             if (self != null) {
-                val sha1 = plugin.publisher()?.snapshot()?.sha1() ?: ""
                 val pushed = delivery.push(self, delivery.resolve(self, sha1), force)
                 if (pushed > 0) {
                     sender.sendMessage(PackMessages.ok("已为你重新加载资源包" + (if (force) "（强制）" else "")))
@@ -184,18 +194,16 @@ class RpsCommand(private val plugin: CommandHost) {
                 }
                 return
             }
+            val controller = publisher?.fanout()
+            if (controller != null) {
+                val all = plugin.onlinePlayers()
+                controller.enqueue(all.map { it.uniqueId() }, sha1, false, force = true)
+                sender.sendMessage(
+                    PackMessages.ok("已把 " + all.size + " 名在线玩家排入推送队列" + if (force) "（强制）" else "")
+                )
+                return
+            }
             var pushed = 0
-        val publisher = plugin.publisher()
-        val controller = publisher?.fanout()
-        if (controller != null) {
-            val all = plugin.onlinePlayers()
-            controller.enqueue(all.map { it.uniqueId() }, publisher.snapshot().sha1(), false, force = true)
-            sender.sendMessage(
-                PackMessages.ok("已把 " + all.size + " 名在线玩家排入推送队列" + if (force) "（强制）" else "")
-            )
-            return
-        }
-            val sha1 = plugin.publisher()?.snapshot()?.sha1() ?: ""
             for (player in plugin.onlinePlayers()) {
                 pushed += delivery.push(player.uniqueId(), delivery.resolve(player.uniqueId(), sha1), force)
             }
@@ -214,7 +222,6 @@ class RpsCommand(private val plugin: CommandHost) {
             sender.sendMessage(PackMessages.error("找不到在线玩家：" + name))
             return
         }
-        val sha1 = plugin.publisher()?.snapshot()?.sha1() ?: ""
         val pushed = delivery.push(target.uniqueId(), delivery.resolve(target.uniqueId(), sha1), force)
         if (pushed > 0) {
             sender.sendMessage(PackMessages.ok("已向 " + target.name() + " 推送" + if (force) "（强制）" else ""))

@@ -73,6 +73,18 @@ class RegisteredSourcesTest {
     }
 
     @Test
+    void emptyBatchDoesNotMutateOrRequestRebuild() {
+        assertFalse(service().batch(List.of(), Set.of()));
+        var cached = service().batchAndRebuildAsync(List.of(), Set.of(), false);
+        assertTrue(cached.isDone());
+        assertEquals("abc", cached.join().sha1());
+        assertTrue(rebuilds.isEmpty());
+        assertEquals(0, registry.revision());
+        service().batchAndRebuildAsync(List.of(), Set.of(), true).join();
+        assertEquals(List.of(true), rebuilds);
+    }
+
+    @Test
     void rejectsIncompleteSource() {
         RegisteredSources service = service();
         assertFalse(service.register(null));
@@ -99,5 +111,46 @@ class RegisteredSourcesTest {
         assertEquals(1, service.reapply(fresh));
         assertEquals(List.of("a"), fresh.all().stream().map(PackSource::id).toList());
         assertEquals(Set.of("a"), service.sourceIds());
+    }
+
+    @Test
+    void dynamicOwnershipSurvivesReloadAndRejectsInvalidBatchesAtomically() {
+        RegisteredSources service = service();
+        PackSource configured = source("a", "config.zip", 1);
+        PackSource override = source("a", "dynamic.zip", 2);
+        registry.put(configured);
+        assertFalse(service.unregister("a"));
+        assertEquals(configured, registry.get("a"));
+        assertTrue(service.batch(List.of(override, source("b", "b.zip", 3)), Set.of()));
+        assertEquals(List.of(false), rebuilds);
+        assertEquals(override, registry.get("a"));
+        assertFalse(service.batch(List.of(source("c", "c.zip", 0), source("", "x", 0)), Set.of("a")));
+        assertFalse(service.batch(List.of(override), Set.of("a")));
+        assertEquals(Set.of("a", "b"), service.sourceIds());
+        assertEquals(override, registry.get("a"));
+        PackSource fresh = source("a", "new.zip", 1);
+        registry.replaceConfig(List.of(fresh));
+        assertEquals(override, registry.get("a"));
+        assertTrue(service.unregister("a"));
+        assertEquals(fresh, registry.get("a"));
+        assertFalse(service.unregister("a"));
+        assertEquals(List.of(false, false), rebuilds);
+    }
+
+    @Test
+    void readersNeverSeePartialBatches() throws Exception {
+        RegisteredSources service = service();
+        var pairs = List.of(List.of(source("a", "a", 0), source("b", "b", 0)),
+                List.of(source("c", "c", 0), source("d", "d", 0)));
+        var ids = List.of(Set.of("a", "b"), Set.of("c", "d"));
+        service.batch(pairs.getFirst(), Set.of());
+        var writer = java.util.concurrent.CompletableFuture.runAsync(() -> {
+            for (int i = 0; i < 5000; i++) service.batch(pairs.get(i % 2), ids.get(1 - i % 2));
+        });
+        do {
+            assertTrue(pairs.contains(registry.ordered()));
+            assertTrue(ids.contains(service.sourceIds()));
+        } while (!writer.isDone());
+        writer.get();
     }
 }

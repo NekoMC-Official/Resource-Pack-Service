@@ -5,15 +5,16 @@ import java.net.UnknownHostException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import moe.nekomc.resourcepack.api.PackStatus;
 import moe.nekomc.resourcepack.config.RpsConfig;
 import moe.nekomc.resourcepack.delivery.DeliveryStatusStore;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
 import moe.nekomc.resourcepack.delivery.PackTarget;
+import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.delivery.WatermarkService;
-import moe.nekomc.resourcepack.pack.PackSnapshot;
+import moe.nekomc.resourcepack.pack.PackChannel;
+import net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
 import net.minecraft.network.protocol.common.ServerboundResourcePackPacket;
 import net.minecraft.server.level.ServerPlayer;
@@ -40,16 +41,15 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     private final String rejectMessage;
     private final DeliveryStatusStore statuses = new DeliveryStatusStore();
     private volatile WatermarkService watermark;
-    private final ConcurrentHashMap<UUID, String> pushedSha1 = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<UUID, UUID> lastPushId = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<UUID, String> lastSha1ByPlayer = new ConcurrentHashMap<>();
-    private volatile String lastUrl = "";
-    private volatile String lastSha1 = "";
+    private final PackReceipts receipts;
+    private static final UUID PACK_ID = PackChannel.DEFAULT.uuid();
+    private final Publication publication = new Publication();
     private volatile boolean closed;
 
     public FabricPackDelivery(
         FabricPlatform platform,
         PackHttpServer server,
+        PackReceipts receipts,
         int joinDelayTicks,
         boolean statusFeedback,
         boolean required,
@@ -59,6 +59,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     ) {
         this.platform = platform;
         this.server = server;
+        this.receipts = receipts;
         this.joinDelayTicks = Math.max(0, joinDelayTicks);
         this.statusFeedback = statusFeedback;
         this.required = required;
@@ -87,10 +88,9 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
 
     @Override
     public String baseUrl() {
-        RpsConfig config = platform.config();
-        if (config != null && !config.deliveryPublicUrl().isBlank()) {
-            return config.deliveryPublicUrl().trim();
-        }
+        var config = platform.config();
+        String custom = PackDelivery.configuredUrl(config.deliveryHttpEnabled(), server, config.deliveryPublicUrl());
+        if (!custom.isBlank()) return custom;
         PackHttpServer current = server;
         if (current == null || !current.running()) {
             return "";
@@ -147,13 +147,21 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     }
 
     @Override
-    public void publish(String url, String sha1) {
-        this.lastUrl = url == null ? "" : url;
-        this.lastSha1 = sha1 == null ? "" : sha1;
-        PackHttpServer current = server;
-        if (current != null) {
-            current.publish(this.lastUrl, this.lastSha1);
-        }
+    public Runnable prepare(String url, String sha1) {
+        return publication.prepare(server, url, sha1);
+    }
+
+    @Override
+    public void remove(UUID packUuid) {
+        platform.runOnServer(() -> {
+            if (closed || platform.server() == null) return;
+            for (ServerPlayer player : platform.server().getPlayerList().getPlayers()) {
+                UUID id = player.getUUID();
+                if (receipts.sent(id, player.connection, publication.current())) continue;
+                statuses.remove(id);
+                receipts.withdraw(id, player.connection, route(player, null));
+            }
+        });
     }
 
     @Override
@@ -161,7 +169,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         return push(playerId, "", force);
     }
 
-        public void setWatermark(WatermarkService service) {
+    public void setWatermark(WatermarkService service) {
         this.watermark = service;
     }
 
@@ -173,15 +181,14 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     @Override
     public PackTarget resolve(UUID playerId, String sha1) {
         WatermarkService service = watermark;
-        String target = sha1 == null ? "" : sha1.trim();
-        if (service == null || !service.enabled() || target.isEmpty() || server == null) {
-            return PackDelivery.super.resolve(playerId, target);
-        }
+        PackTarget current = publication.current();
+        if (!current.sha1().equals(sha1)) return new PackTarget("", "");
+        if (service == null || !service.enabled() || server == null) return current;
         ServerPlayer online = platform.player(playerId);
         String name = online == null ? "" : online.getGameProfile().name();
         WatermarkService.Variant variant = service.variantFor(playerId, name);
         if (variant == null) {
-            return PackDelivery.super.resolve(playerId, target);
+            return current;
         }
         return new PackTarget(server.variantUrl(variant.sha1()), variant.sha1());
     }
@@ -197,24 +204,14 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         return send(playerId, target.url(), target.sha1() == null ? "" : target.sha1(), force);
     }
 
-
-/** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
+    /** 按指定摘要推送；sha1 为空时回退到最近一次发布的摘要。 */
     @Override
     public int push(UUID playerId, String sha1Override, boolean force) {
         if (playerId == null || closed) {
             return 0;
         }
-        String sha1 = sha1Override == null || sha1Override.isBlank() ? lastSha1 : sha1Override;
-        if (sha1 == null || sha1.isBlank()) {
-            var publisher = platform.publisher();
-            PackSnapshot snapshot = publisher == null ? null : publisher.snapshot();
-            if (snapshot != null) {
-                sha1 = snapshot.sha1();
-            }
-        }
-        if (sha1 == null || sha1.isBlank()) {
-            return 0;
-        }
+        String sha1 = sha1Override == null || sha1Override.isBlank() ? publication.current().sha1() : sha1Override;
+        if (sha1.isBlank()) return 0;
         PackTarget target = resolve(playerId, sha1);
         if (target == null || target.url() == null || target.url().isBlank()) {
             return 0;
@@ -222,12 +219,29 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         return send(playerId, target.url(), target.sha1(), force);
     }
 
+    private PackReceipts.Route route(ServerPlayer player, PackTarget target) {
+        var connection = player.connection;
+        return new PackReceipts.Route(
+                () -> !closed && (target == null || publication.current() == target),
+                () -> connection.send(new ClientboundResourcePackPopPacket(Optional.of(PACK_ID))),
+                task -> platform.runOnServerLater(task, PackReceipts.TIMEOUT_TICKS),
+                required ? () -> {
+                    ServerPlayer online = platform.player(player.getUUID());
+                    if (!closed && online != null && online.connection == connection) {
+                        connection.disconnect(MiniMessages.parse(PackReceipts.RECONNECT));
+                    }
+                } : null);
+    }
+
     private int send(UUID playerId, String target, String targetSha1, boolean force) {
+        PackTarget current = publication.current();
+        if (current.sha1().isBlank() || (!current.sha1().equals(targetSha1)
+                && (watermark == null || watermark.find(targetSha1) == null))) return 0;
         Optional<net.minecraft.network.chat.Component> hint =
             prompt.isBlank() ? Optional.empty() : Optional.of(MiniMessages.parse(prompt));
         boolean needed = announceRequired;
-        UUID pushId = UUID.randomUUID();
         platform.runOnServer(() -> {
+            if (closed || current != publication.current()) return;
             ServerPlayer online = platform.player(playerId);
             if (online == null) {
                 var publisher = platform.publisher();
@@ -237,21 +251,15 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
                 }
                 return;
             }
+            receipts.send(playerId, online.connection, current, targetSha1, route(online, current), () -> {
                 WatermarkService service = watermark;
-                if (service != null) {
-                    service.record(playerId, online.getGameProfile().name(), targetSha1);
-                }
-            platform.logger().info(LOG_PREFIX + "向玩家 " + online.getGameProfile().name() + " 推送资源包（必装提示=" + needed + "）：" + target);
-            online.connection.send(new ClientboundResourcePackPushPacket(
-                pushId, target, targetSha1, needed, hint));
-            pushedSha1.put(pushId, targetSha1);
-            lastSha1ByPlayer.put(playerId, targetSha1);
-            UUID previousPush = lastPushId.put(playerId, pushId);
-            if (previousPush != null) {
-                pushedSha1.remove(previousPush);
-            }
-            statuses.record(playerId, online.getGameProfile().name(), PackStatus.PENDING, targetSha1);
-            platform.statusChanged(playerId, online.getGameProfile().name(), PackStatus.PENDING, targetSha1);
+                String name = online.getGameProfile().name();
+                if (service != null) service.record(playerId, name, targetSha1);
+                platform.logger().info(LOG_PREFIX + "向玩家 " + name + " 推送资源包（必装提示=" + needed + "）：" + target);
+                online.connection.send(new ClientboundResourcePackPushPacket(PACK_ID, target, targetSha1, needed, hint));
+                statuses.record(playerId, name, PackStatus.PENDING, targetSha1);
+                platform.statusChanged(playerId, name, PackStatus.PENDING, targetSha1);
+            });
         });
         return 1;
     }
@@ -286,10 +294,11 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         UUID id = player.getUUID();
         long delay = Math.max(1L, joinDelayTicks) * 50L;
         platform.scheduler().runAsyncTimer(delay, 0L, () -> {
+            if (closed || publication.current().sha1().isBlank() || platform.player(id) != player) return;
             var publisher = platform.publisher();
             var controller = publisher == null ? null : publisher.fanout();
             if (controller != null) {
-                controller.enqueue(java.util.List.of(id), lastSha1, true);
+                controller.enqueue(java.util.List.of(id), publication.current().sha1(), true);
             } else {
                 push(id, false);
             }
@@ -299,11 +308,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
     /** 玩家下线：清掉当前状态，历史留给 /rps rejected。 */
     public void onQuit(UUID playerId) {
         statuses.remove(playerId);
-        lastSha1ByPlayer.remove(playerId);
-        UUID sent = lastPushId.remove(playerId);
-        if (sent != null) {
-            pushedSha1.remove(sent);
-        }
+        receipts.quit(playerId);
         var publisher = platform.publisher();
         var controller = publisher == null ? null : publisher.fanoutOrNull();
         if (controller != null) {
@@ -318,38 +323,27 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         }
         UUID id = player.getUUID();
         String name = player.getGameProfile().name();
-        UUID sentId = pushId != null ? pushId : lastPushId.get(id);
-        String fallback = lastSha1ByPlayer.getOrDefault(id, lastSha1);
-        String sha1 = sentId == null ? fallback : pushedSha1.getOrDefault(sentId, fallback);
-        PackStatus mapped = switch (action) {
-            case SUCCESSFULLY_LOADED -> PackStatus.LOADED;
-            case DECLINED -> PackStatus.DECLINED;
-            case DISCARDED -> null;
-            case FAILED_DOWNLOAD, FAILED_RELOAD -> PackStatus.FAILED;
-            case INVALID_URL -> PackStatus.INVALID_URL;
-            case ACCEPTED, DOWNLOADED -> PackStatus.PENDING;
-        };
-        if (closed) {
-            return;
-        }
-        if (mapped == null) {
-            // DISCARDED 是客户端丢弃旧包（换包/退出）的通知，Paper 侧同样不记录、不断开。
-            platform.logger().fine(LOG_PREFIX + "玩家 " + name + " 丢弃了资源包通知");
-            return;
-        }
-        if (sentId != null && mapped != PackStatus.PENDING) {
-            // 终态回执才消费 pushId 映射：ACCEPTED/DOWNLOADED 之后还有一次 SUCCESSFULLY_LOADED。
-            pushedSha1.remove(sentId);
-        }
-        // 26.3 的同一次加载会从 Netty 与主线程各投递一次同样回执，重复状态只记第一次，
-        // 免得重复打日志、重复触发断开排程。
-        if (statuses.status(id) == mapped && java.util.Objects.equals(statuses.hash(id), sha1)) {
-            return;
-        }
+        if (!PACK_ID.equals(pushId)) return;
+        if (closed || platform.player(id) != player) return;
+        PackStatus mapped = mapStatus(action);
+        var attempt = receipts.receive(id, player.connection, publication.current(), mapped);
+        if (attempt == null) return;
+        String sha1 = attempt.sha1();
         statuses.record(id, name, mapped, sha1);
         platform.statusChanged(id, name, mapped, sha1);
         var publisher = platform.publisher();
         var controller = publisher == null ? null : publisher.fanoutOrNull();
+        if (PackReceipts.mustDisconnect(required, mapped)) {
+            if (controller != null) controller.abandon(id);
+            platform.logger().warning(LOG_PREFIX + "玩家 " + name + " 未加载必装资源包：" + action);
+            platform.runOnServerLater(() -> {
+                ServerPlayer online = platform.player(id);
+                if (online != null && !closed && receipts.current(id, online.connection, publication.current(), attempt)) {
+                    online.connection.disconnect(MiniMessages.parse(rejectMessage));
+                }
+            }, 1);
+            return;
+        }
         if (controller != null) {
             controller.onStatus(id, mapped, sha1);
         }
@@ -362,15 +356,7 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
                 }
             }
             case DECLINED -> {
-                if (required) {
-                    platform.logger().warning(LOG_PREFIX + "玩家 " + name + " 拒绝了必装资源包，已排程断开");
-                    platform.runOnServerLater(() -> {
-                        ServerPlayer online = platform.player(id);
-                        if (online != null) {
-                            online.connection.disconnect(MiniMessages.parse(rejectMessage));
-                        }
-                    }, 1);
-                } else if (statusFeedback) {
+                if (statusFeedback) {
                     platform.logger().info(LOG_PREFIX + "玩家 " + name + " 拒绝了资源包");
                     player.sendSystemMessage(MiniMessages.parse(LOG_PREFIX + "你拒绝了资源包，可在选项里重新启用"));
                 } else {
@@ -384,8 +370,19 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         }
     }
 
+    static PackStatus mapStatus(ServerboundResourcePackPacket.Action action) {
+        return switch (action) {
+            case SUCCESSFULLY_LOADED -> PackStatus.LOADED;
+            case DECLINED -> PackStatus.DECLINED;
+            case DISCARDED -> null;
+            case FAILED_DOWNLOAD, FAILED_RELOAD -> PackStatus.FAILED;
+            case INVALID_URL -> PackStatus.INVALID_URL;
+            case ACCEPTED, DOWNLOADED -> PackStatus.PENDING;
+        };
+    }
+
     private String describeUrl() {
-        String url = lastUrl;
+        String url = publication.current().url();
         return url.isBlank() ? "（还没有可用地址）" : url;
     }
 
@@ -396,10 +393,6 @@ public final class FabricPackDelivery implements PackDelivery, AutoCloseable {
         if (current != null) {
             current.close();
         }
-        lastUrl = "";
-        lastSha1 = "";
-        pushedSha1.clear();
-        lastPushId.clear();
-        lastSha1ByPlayer.clear();
+        publication.clear();
     }
 }

@@ -2,7 +2,6 @@ package moe.nekomc.resourcepack.pack
 
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Supplier
 import moe.nekomc.resourcepack.api.BuildResult
 import moe.nekomc.resourcepack.api.PackSource
@@ -21,42 +20,52 @@ class RegisteredSources(
     private val host: Host
 ) : ResourcePackService {
 
-    private val registered = ConcurrentHashMap<String, PackSource>()
+    override fun register(source: PackSource?): Boolean =
+        source != null && batch(listOf(source), emptySet())
 
-    override fun register(source: PackSource?): Boolean {
-        if (source == null) {
-            return false
-        }
-        val id = source.id()
-        if (id.isNullOrBlank() || source.file() == null) {
-            return false
-        }
-        registered[id] = source
-        registry.get().put(source)
+    override fun unregister(id: String): Boolean {
+        if (id.isBlank() || !registry.get().updateDynamic(emptyMap(), setOf(id))) return false
         host.rebuild(false)
         return true
     }
 
-    override fun unregister(id: String): Boolean {
-        if (id.isBlank()) {
-            return false
+    override fun batch(upserts: List<PackSource>, removals: Set<String>): Boolean {
+        if (upserts.isEmpty() && removals.isEmpty()) return false
+        if (!applyBatch(upserts, removals)) return false
+        host.rebuild(false)
+        return true
+    }
+
+    override fun batchAndRebuildAsync(
+        upserts: List<PackSource>, removals: Set<String>, forcePush: Boolean
+    ): CompletableFuture<BuildResult> {
+        if (upserts.isEmpty() && removals.isEmpty()) {
+            return if (forcePush) host.rebuildAsync(true) else CompletableFuture.completedFuture(host.snapshot())
         }
-        val removed = registered.remove(id) != null
-        registry.get().remove(id)
-        if (removed) {
-            host.rebuild(false)
+        if (!applyBatch(upserts, removals)) {
+            return CompletableFuture.completedFuture(BuildResult.unavailable("来源批次无效：检查 id、文件及重复项"))
         }
-        return removed
+        return host.rebuildAsync(forcePush)
+    }
+
+    private fun applyBatch(upserts: List<PackSource?>, removals: Set<String?>): Boolean {
+        val ids = removals.filterNotNull().toSet()
+        if (ids.size != removals.size || ids.any { it.isBlank() }) return false
+        val next = linkedMapOf<String, PackSource>()
+        for (source in upserts) {
+            val id = source?.id()
+            if (id.isNullOrBlank() || id in ids || id in next || source.file() == null) return false
+            next[id] = source
+        }
+        registry.get().updateDynamic(next, ids)
+        return true
     }
 
     override fun invalidate(id: String) {
-        if (id.isBlank() || !registered.containsKey(id)) {
-            return
-        }
-        host.rebuild(false)
+        if (id in sourceIds()) host.rebuild(false)
     }
 
-    override fun sourceIds(): Set<String> = HashSet(registered.keys)
+    override fun sourceIds(): Set<String> = registry.get().registered().keys
 
     override fun version(): Int = host.status().version()
 
@@ -87,15 +96,9 @@ class RegisteredSources(
 
     /** 重载配置后把注册过的来源重投进新注册表，返回重投数量。 */
     fun reapply(fresh: SourceRegistry): Int {
-        var restored = 0
-        for (source in registered.values) {
-            if (source.file() == null) {
-                continue
-            }
-            fresh.put(source)
-            restored++
-        }
-        return restored
+        val sources = registry.get().registered()
+        fresh.updateDynamic(sources, emptySet())
+        return sources.size
     }
 
     /** 把通过的来源转成合并器认的 DTO。 */

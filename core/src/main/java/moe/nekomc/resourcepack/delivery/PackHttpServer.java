@@ -16,8 +16,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
@@ -26,13 +24,10 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
+import moe.nekomc.resourcepack.core.Hashing;
+import moe.nekomc.resourcepack.pack.PackChannel;
 
-/**
- * 只提供固定一个文件的 HTTP 出口（JDK 内置 HttpServer）。
- *
- * <p>没有路由、没有目录、没有参数：请求路径必须与构造时给的路径完全一致，其余一律 404，
- * 因此天然不存在路径穿越。带 ETag / If-None-Match，同一版本重复请求只花一个 304。</p>
- */
+/** 仅提供当前通道的摘要地址、兼容地址或已签发的水印变体。 */
 public final class PackHttpServer implements AutoCloseable {
 
     private static final String THREAD_PREFIX = "rps-http-";
@@ -55,21 +50,14 @@ public final class PackHttpServer implements AutoCloseable {
     private final Semaphore slots;
     private final TokenBucket egress;
     private final AtomicLong rejected = new AtomicLong();
-    // 同一个文件的摘要只算一次：并发冷启动不会各自把整包读一遍。
-    private final ConcurrentHashMap<String, CompletableFuture<String>> etagComputing = new ConcurrentHashMap<>();
-
+    // null 表示首轮尚未就绪，file 为 null 表示已发布空态。
+    private record Publication(Path file, String url, String sha1, String originalDigest) {}
+    private volatile Publication publication;
     private volatile HttpServer server;
     private volatile ExecutorService executor;
     private volatile int actualPort = -1;
-    private volatile EtagEntry etagEntry = new EtagEntry("", "");
-    private volatile String publishedSha1 = "";
-    private volatile String lastUrl = "";
     private volatile WatermarkService watermark;
     private volatile String variantPath = "/pack/v/";
-
-    /** 摘要缓存的键值对：一起替换，读者不会看到「新 key + 旧 value」。 */
-    private record EtagEntry(String key, String value) {
-    }
 
     public PackHttpServer(Path zipFile, String bind, int port, String urlPath) {
         this(zipFile, bind, port, urlPath, DEFAULT_MAX_CONCURRENT, 0L);
@@ -81,7 +69,13 @@ public final class PackHttpServer implements AutoCloseable {
      */
     public PackHttpServer(
             Path zipFile, String bind, int port, String urlPath, int maxConcurrent, long egressBytesPerSecond) {
+        this(zipFile, bind, port, urlPath, maxConcurrent, egressBytesPerSecond, false);
+    }
+
+    public PackHttpServer(Path zipFile, String bind, int port, String urlPath, int maxConcurrent,
+                          long egressBytesPerSecond, boolean serveBeforeReady) {
         this.zipFile = zipFile;
+        if (serveBeforeReady) publication = new Publication(zipFile, "", "", "");
         this.bind = bind == null || bind.isBlank() ? "0.0.0.0" : bind.trim();
         // 端口合法性留到 start 里检查：那里能把失败统一转成 IOException，由调用方降级而不是让插件半死。
         this.configuredPort = port;
@@ -154,7 +148,7 @@ public final class PackHttpServer implements AutoCloseable {
     }
 
     /** 设置水印服务与变体路径；传 null 关闭变体路由。 */
-    public void setWatermark(WatermarkService service, String path) {
+    public synchronized void setWatermark(WatermarkService service, String path) {
         this.watermark = service;
         String normalized = path == null ? "/pack/v/" : path.trim();
         if (normalized.isEmpty()) {
@@ -167,8 +161,8 @@ public final class PackHttpServer implements AutoCloseable {
             normalized = normalized + "/";
         }
         this.variantPath = normalized;
-        if (service != null && !publishedSha1.isEmpty() && zipFile != null) {
-            service.reset(zipFile, publishedSha1);
+        if (service != null && publication != null) {
+            service.reset(publication.file(), publication.sha1());
         }
     }
 
@@ -183,7 +177,8 @@ public final class PackHttpServer implements AutoCloseable {
     /** 生成某个变体的绝对地址；baseUrl 为空时退回相对路径。 */
     public String variantUrl(String sha1) {
         String path = variantPath + (sha1 == null ? "" : sha1);
-        String base = lastUrl;
+        Publication selected = publication;
+        String base = selected == null ? "" : selected.url();
         if (base == null || base.isBlank()) {
             return path;
         }
@@ -191,15 +186,18 @@ public final class PackHttpServer implements AutoCloseable {
             java.net.URI uri = java.net.URI.create(base);
             if (uri.getScheme() != null && uri.getAuthority() != null) {
                 String prefix = "";
-                String publicPath = uri.getPath();
-                if (publicPath != null && urlPath != null && publicPath.endsWith(urlPath)) {
+                String publicPath = uri.getRawPath();
+                String route = PackChannel.DEFAULT.path(selected.sha1());
+                if (publicPath.endsWith(route)) {
+                    prefix = publicPath.substring(0, publicPath.length() - route.length());
+                } else if (publicPath.endsWith(urlPath)) {
                     prefix = publicPath.substring(0, publicPath.length() - urlPath.length());
                 }
                 if ("/".equals(prefix)) {
                     prefix = "";
                 }
                 String full = prefix + (path.startsWith("/") ? path : "/" + path);
-                return uri.getScheme() + "://" + uri.getAuthority() + full;
+                return uri.getScheme() + "://" + uri.getRawAuthority() + full + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
             }
         } catch (IllegalArgumentException ignored) {
             // 配置里的 public-url 不是合法 URI 时按相对路径下发
@@ -213,66 +211,77 @@ public final class PackHttpServer implements AutoCloseable {
 
     private void handle(HttpExchange exchange) throws IOException {
         try (exchange) {
+            var headers = exchange.getResponseHeaders();
+            headers.set("Cache-Control", "no-store");
             String method = exchange.getRequestMethod();
-            String rawPath = exchange.getRequestURI().getRawPath();
-            WatermarkService service = watermark;
-            boolean watermarked = service != null && service.enabled();
-            boolean variantRequest = watermarked && isVariantPath(rawPath);
-            String variantSha1 = variantRequest ? rawPath.substring(variantPath.length()) : "";
-            if (variantRequest && (variantSha1.isEmpty() || variantSha1.indexOf('/') >= 0)) {
-                exchange.sendResponseHeaders(404, -1);
-                return;
-            }
-            if (!variantRequest && !urlPath.equals(rawPath)) {
-                exchange.sendResponseHeaders(404, -1);
-                return;
-            }
-            if (!variantRequest && watermarked) {
-                exchange.sendResponseHeaders(404, -1);
-                return;
-            }
+            String path = exchange.getRequestURI().getRawPath();
             if (!"GET".equals(method) && !"HEAD".equals(method)) {
-                exchange.getResponseHeaders().set("Allow", "GET, HEAD");
+                headers.set("Allow", "GET, HEAD");
                 exchange.sendResponseHeaders(405, -1);
                 return;
             }
-            Path file = zipFile;
-            if (file == null || !Files.isRegularFile(file)) {
-                exchange.sendResponseHeaders(404, -1);
-                return;
-            }
-            WatermarkService.Variant variant = null;
-            long size;
-            String current;
-            if (variantRequest) {
-                variant = service.find(variantSha1);
-                if (variant == null) {
+            Publication selected;
+            FileChannel opened;
+            WatermarkService.Variant variant;
+            boolean immutable;
+            // 选路与打开句柄之间不能切版或清理旧文件。网络传输在锁外进行。
+            synchronized (this) {
+                selected = publication;
+                if (selected == null) {
+                    exchange.sendResponseHeaders(503, -1);
+                    return;
+                }
+                WatermarkService service = watermark;
+                boolean marked = service != null && service.enabled();
+                variant = marked && isVariantPath(path) ? service.find(path.substring(variantPath.length())) : null;
+                immutable = !selected.sha1().isEmpty() && path.equals(PackChannel.DEFAULT.path(selected.sha1()));
+                if (selected.file() == null || (marked ? variant == null : !immutable && !urlPath.equals(path))) {
                     exchange.sendResponseHeaders(404, -1);
                     return;
                 }
-                size = variant.baseSize() + variant.comment().length;
-                current = Sha1Hex.quote(variant.sha1());
-            } else {
-                size = Files.size(file);
-                current = etagFor(file);
+                try {
+                    opened = FileChannel.open(selected.file(), StandardOpenOption.READ);
+                } catch (java.nio.file.NoSuchFileException missing) {
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
             }
-            if (!current.isEmpty()) {
-                exchange.getResponseHeaders().set("ETag", current);
-            }
-            exchange.getResponseHeaders().set("Cache-Control", "no-cache");
-            exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
-            String ifNoneMatch = exchange.getRequestHeaders().getFirst("If-None-Match");
-            if (ifNoneMatch != null && matchesEtag(ifNoneMatch, current)) {
-                exchange.sendResponseHeaders(304, -1);
-                return;
-            }
-            if (!acquireSlot()) {
-                exchange.getResponseHeaders().set("Retry-After", "1");
-                exchange.sendResponseHeaders(503, -1);
-                return;
-            }
-            try {
-                try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+            try (FileChannel channel = opened) {
+                long size = channel.size();
+                String digest = selected.sha1();
+                if (selected.file().equals(zipFile)) {
+                    // 仅兼容独立使用的可变文件出口，读同一个句柄以识别外部替换。
+                    String actual = sha1Of(channel);
+                    if (immutable && !actual.equals(digest)) {
+                        exchange.sendResponseHeaders(404, -1);
+                        return;
+                    }
+                    if (!actual.equals(selected.originalDigest())) digest = actual;
+                }
+                if (variant != null) {
+                    if (size != variant.baseSize() || !digest.equals(selected.sha1())) {
+                        exchange.sendResponseHeaders(404, -1);
+                        return;
+                    }
+                    size += variant.comment().length;
+                    digest = variant.sha1();
+                }
+                String current = Sha1Hex.quote(digest);
+                headers.set("ETag", current);
+                headers.set("Cache-Control", immutable ? "public, max-age=31536000, immutable" : "no-cache");
+                headers.set("X-Content-Type-Options", "nosniff");
+                String ifNoneMatch = exchange.getRequestHeaders().getFirst("If-None-Match");
+                if (ifNoneMatch != null && matchesEtag(ifNoneMatch, current)) {
+                    exchange.sendResponseHeaders(304, -1);
+                    return;
+                }
+                if (!acquireSlot()) {
+                    headers.set("Cache-Control", "no-store");
+                    headers.set("Retry-After", "1");
+                    exchange.sendResponseHeaders(503, -1);
+                    return;
+                }
+                try {
                     exchange.getResponseHeaders().set("Content-Type", "application/zip");
                     if ("HEAD".equals(method)) {
                         exchange.getResponseHeaders().set("Content-Length", Long.toString(size));
@@ -296,9 +305,9 @@ public final class PackHttpServer implements AutoCloseable {
                             target.write(ByteBuffer.wrap(tail));
                         }
                     }
+                } finally {
+                    slots.release();
                 }
-            } finally {
-                slots.release();
             }
         }
     }
@@ -383,47 +392,6 @@ public final class PackHttpServer implements AutoCloseable {
         }
     }
 
-    /** 按大小与修改时间缓存摘要，避免每次请求都把整包回读一遍。 */
-    private String etagFor(Path file) throws IOException {
-        String key;
-        try {
-            key = file + "|" + Files.size(file) + "|" + Files.getLastModifiedTime(file).toMillis();
-        } catch (IOException error) {
-            return "";
-        }
-        EtagEntry cached = etagEntry;
-        if (cached.key().equals(key)) {
-            return cached.value();
-        }
-        CompletableFuture<String> mine = new CompletableFuture<>();
-        CompletableFuture<String> running = etagComputing.putIfAbsent(key, mine);
-        if (running != null) {
-            try {
-                return running.get(30L, TimeUnit.SECONDS);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                return "";
-            } catch (Exception error) {
-                return "";
-            }
-        }
-        try {
-            String digest = sha1Of(file);
-            String value = digest.isEmpty() ? "" : Sha1Hex.quote(digest);
-            if (!value.isEmpty()) {
-                // 读失败时不要把空摘要写进缓存，否则这个版本会一直不发 ETag。
-                this.etagEntry = new EtagEntry(key, value);
-            }
-            mine.complete(value);
-            return value;
-        } catch (RuntimeException error) {
-            mine.completeExceptionally(error);
-            throw error;
-        } finally {
-            etagComputing.remove(key, mine);
-        }
-    }
-
     /** 按 RFC 9110 逐个比对 If-None-Match：支持逗号分隔、W/ 前缀与通配符 *。 */
     private static boolean matchesEtag(String header, String etag) {
         if (etag.isEmpty()) {
@@ -444,46 +412,56 @@ public final class PackHttpServer implements AutoCloseable {
         return false;
     }
 
-    private static String sha1Of(Path file) {
+    private static String sha1Of(FileChannel channel) throws IOException {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-1");
-            try (var in = Files.newInputStream(file)) {
-                byte[] buffer = new byte[8192];
-                int read;
-                while ((read = in.read(buffer)) > 0) {
-                    digest.update(buffer, 0, read);
-                }
+            ByteBuffer buffer = ByteBuffer.allocate(TRANSFER_CHUNK);
+            while (channel.read(buffer) > 0) {
+                digest.update(buffer.flip());
+                buffer.clear();
             }
-            StringBuilder hex = new StringBuilder(40);
-            for (byte value : digest.digest()) {
-                hex.append(String.format(Locale.ROOT, "%02x", value));
-            }
-            return hex.toString();
-        } catch (IOException | NoSuchAlgorithmException exception) {
-            return "";
+            return Hashing.hex(digest.digest());
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
         }
     }
 
-    /** 发布新版本时更新 ETag；url 只用于状态显示。 */
-    public void publish(String url, String sha1) {
-        this.lastUrl = url == null ? "" : url;
-        // 摘要还会给状态页看；ETag 交给 etagFor 按文件实际内容算。
-        this.publishedSha1 = sha1 == null ? "" : sha1;
-        EtagEntry seeded = new EtagEntry("", "");
-        String value = sha1 == null ? "" : sha1.trim();
-        if (!value.isEmpty()) {
-            try {
-                String key = zipFile + "|" + Files.size(zipFile) + "|" + Files.getLastModifiedTime(zipFile).toMillis();
-                seeded = new EtagEntry(key, Sha1Hex.quote(value));
-            } catch (IOException ignored) {
-                // 文件暂时不可读时退回按需计算，不影响发布。
+    public synchronized void publish(String url, String sha1) {
+        prepare(url, sha1, true).run();
+    }
+
+    synchronized Runnable prepare(String url, String sha1) {
+        // 冷启动可选的旧别名必须在替换前关闭，避免它跟随尚未提交的文件。
+        if (publication != null && zipFile.equals(publication.file())) publication = null;
+        return prepare(url, sha1, false);
+    }
+
+    private Runnable prepare(String url, String sha1, boolean allowAlias) {
+        String digest = sha1 == null ? "" : sha1.toLowerCase(Locale.ROOT);
+        Path file = null;
+        String original = "";
+        if (!digest.isBlank()) {
+            if (Sha1Hex.toBytes(digest) == null) throw new IllegalArgumentException("无效的 SHA-1");
+            file = PackChannel.DEFAULT.file(zipFile.toAbsolutePath().getParent(), digest);
+            if (!Files.isRegularFile(file)) {
+                if (!allowAlias) throw new IllegalStateException("找不到已校验的资源包：" + digest);
+                file = zipFile;
+                try {
+                    original = Hashing.sha1Hex(file);
+                } catch (IOException error) {
+                    throw new java.io.UncheckedIOException(error);
+                }
             }
         }
-        this.etagEntry = seeded;
-        WatermarkService service = this.watermark;
-        if (service != null && zipFile != null) {
-            service.reset(zipFile, this.publishedSha1);
-        }
+        Publication next = new Publication(file, url == null ? "" : url, digest, original);
+        WatermarkService service = watermark;
+        Runnable reset = service == null ? null : service.prepareReset(file, digest);
+        return () -> {
+            synchronized (this) {
+                if (reset != null) reset.run();
+                publication = next;
+            }
+        };
     }
 
     /** 实际监听的端口；未启动时为 -1。 */
@@ -503,12 +481,14 @@ public final class PackHttpServer implements AutoCloseable {
 
     /** 最近一次发布的摘要；状态页用来对照。 */
     public String sha1() {
-        return publishedSha1;
+        Publication value = publication;
+        return value == null ? "" : value.sha1();
     }
 
     /** 最近一次发布的下载地址，仅用于状态显示。 */
     public String lastUrl() {
-        return lastUrl;
+        Publication value = publication;
+        return value == null ? "" : value.url();
     }
 
     public boolean running() {

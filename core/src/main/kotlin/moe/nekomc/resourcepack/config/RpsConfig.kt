@@ -3,6 +3,7 @@ package moe.nekomc.resourcepack.config
 import java.nio.file.Files
 import java.nio.file.Path
 import moe.nekomc.resourcepack.core.ZipSource
+import moe.nekomc.resourcepack.pack.PackChannel
 import moe.nekomc.resourcepack.platform.ConfigSource
 
 /**
@@ -31,6 +32,7 @@ class RpsConfig private constructor(
     private val notifyText: String,
     private val joinDelay: Int,
     private val statusFeedbackOn: Boolean,
+    private val serveEarly: Boolean,
     private val httpOn: Boolean,
     private val httpBindAddress: String,
     private val httpPortNumber: Int,
@@ -114,6 +116,8 @@ class RpsConfig private constructor(
 
     /** 是否向玩家与日志反馈资源包加载结果。 */
     fun deliveryStatusFeedback(): Boolean = statusFeedbackOn
+
+    fun serveBeforeReady(): Boolean = serveEarly
 
     /** 是否启动内置 HTTP 出口。 */
     fun deliveryHttpEnabled(): Boolean = httpOn
@@ -277,6 +281,8 @@ class RpsConfig private constructor(
                     "off"
                 }
 
+            val publicUrl = config.getString("delivery.http.public-url", "").orEmpty().trim()
+            if (publicUrl.isNotEmpty()) PackChannel.publicAddress(publicUrl)
             val httpPath = (config.getString("delivery.http.path", "/pack/merged.zip") ?: "/pack/merged.zip")
                 .trim().ifBlank { "/pack/merged.zip" }
             var variantPath = (config.getString("delivery.http.variant-path", "/pack/v/") ?: "/pack/v/").trim()
@@ -308,11 +314,12 @@ class RpsConfig private constructor(
                 notifyText = config.getString("push.notify-message", DEFAULT_NOTIFY) ?: DEFAULT_NOTIFY,
                 joinDelay = config.getInt("delivery.join-delay-ticks", 1).coerceAtLeast(0),
                 statusFeedbackOn = config.getBoolean("delivery.status-feedback", true),
+                serveEarly = config.getBoolean("startup.serve-before-ready", false),
                 httpOn = config.getBoolean("delivery.http.enabled", true),
                 httpBindAddress = config.getString("delivery.http.bind", "0.0.0.0") ?: "0.0.0.0",
                 httpPortNumber = config.getInt("delivery.http.port", 25580).coerceIn(0, 65535),
                 httpUrlPath = httpPath,
-                httpPublicUrl = (config.getString("delivery.http.public-url", "") ?: "").trim(),
+                httpPublicUrl = publicUrl,
                 httpMaxConcurrent = config.getInt("delivery.http.max-concurrent", 64).coerceIn(1, 256),
                 httpEgressKbps = config.getInt("delivery.http.egress-kbps", 0).coerceIn(0, 10_000_000),
                 httpVariantPath = variantPath,

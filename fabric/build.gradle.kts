@@ -30,6 +30,13 @@ dependencies {
 
     // gson 由 Minecraft 自带，编译期借用，不打进包
     compileOnly("com.google.code.gson:gson:2.15.0")
+    testImplementation(platform("org.junit:junit-bom:6.1.3"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 // 回执钩子靠 mixin：refmap 名字固定，避免和别的 mod 撞。

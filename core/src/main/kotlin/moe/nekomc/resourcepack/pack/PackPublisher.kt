@@ -4,18 +4,20 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import moe.nekomc.resourcepack.api.BuildResult
-import moe.nekomc.resourcepack.config.RpsConfig
+import moe.nekomc.resourcepack.core.Hashing
+import moe.nekomc.resourcepack.core.PublicationStaging
 import moe.nekomc.resourcepack.core.ZipSource
 import moe.nekomc.resourcepack.delivery.FanoutController
 import moe.nekomc.resourcepack.merge.MergeResult
@@ -31,34 +33,40 @@ import moe.nekomc.resourcepack.merge.Mergers
  */
 class PackPublisher(private val plugin: PackHost) {
 
-    /** 等待者绑定到"第几轮构建"：本轮开始后才注册的等待者由下一轮完成，不会被旧结果提前唤醒。 */
-    private data class Waiter(val round: Int, val future: CompletableFuture<BuildResult>)
+    private data class Publication(val snapshot: PackSnapshot, val ok: Boolean)
 
-    private val current = AtomicReference(PackSnapshot.empty())
-    private val running = AtomicBoolean(false)
-    private val pending = AtomicBoolean(false)
-    private val pendingAnnounce = AtomicBoolean(false)
-    private val roundSeq = AtomicInteger(0)
-    private val waiters = ConcurrentLinkedQueue<Waiter>()
+    private class Round {
+        var announce = false
+        val waiters = mutableListOf<CompletableFuture<BuildResult>>()
+
+        fun finish(result: BuildResult) {
+            // complete 会内联执行调用方回调，回调可能同步等待下一轮。
+            for (waiter in waiters) Thread.startVirtualThread { waiter.complete(result) }
+        }
+    }
+
+    private val channel = PackChannel.DEFAULT
+    private val current = AtomicReference(Publication(PackSnapshot.empty(), false))
+    private val roundLock = Any()
+    private val publicationLock = Any()
+    private var running = false
+    private var pending: Round? = null
+    private var inFlight: Round? = null
     private val community = AtomicReference<List<ZipSource>>(emptyList())
     private val fanoutRef = AtomicReference<FanoutController?>(null)
-
-    /** 本实例是否仍然有效；reload / onDisable 会把旧实例作废，在途构建据此放弃结果。 */
     private val active = AtomicBoolean(true)
+    private var lastFingerprint: String? = null
+    private var cleaned = false
 
-    /** 上一轮成功构建的输入指纹；输入未变时直接复用产物，不再起外部进程。 */
-    private val lastFingerprint = AtomicReference<String?>(null)
+    fun snapshot(): PackSnapshot = current.get().snapshot
 
-    fun snapshot(): PackSnapshot = current.get()
-
-    /** 只读探针：reload 之后旧实例会变成 false，测试与诊断用。 */
     fun isActive(): Boolean = active.get()
 
-    /** 当前构建结果；失败时保留上一版字段并带 error。 */
     fun buildResult(): BuildResult {
-        val value = current.get()
-        val ok = value.version() > 0 && value.url().isNotBlank() && value.error().isBlank()
-        return BuildResult(ok, value.sha1(), value.version().toLong(), value.url(), value.entries(), value.bytes(), value.error().ifBlank { null })
+        val (value, ok) = current.get()
+        val empty = value.revision() > 0 && value.sha1().isEmpty()
+        return BuildResult(ok, value.sha1(), value.version().toLong(), value.url(), value.entries(),
+            value.bytes(), value.error(), value.revision(), empty, value.includedSources())
     }
 
     /** 社区包按插件绑定筛选后的来源；由插件入口在启动/重载/插件启停时刷新。 */
@@ -86,27 +94,96 @@ class PackPublisher(private val plugin: PackHost) {
 
     fun communitySources(): List<ZipSource> = community.get()
 
-    fun building(): Boolean = running.get()
+    fun building(): Boolean = synchronized(roundLock) { running }
 
-    /** 发起构建并等待本轮（或合并后的下一轮）结果。 */
-    fun rebuildAsync(announce: Boolean): CompletableFuture<BuildResult> {
-        if (!active.get()) {
-            return CompletableFuture.completedFuture(BuildResult.unavailable("发布器已被替换"))
+    fun rebuildAsync(announce: Boolean): CompletableFuture<BuildResult> =
+        CompletableFuture<BuildResult>().also { request(announce, it) }
+
+    fun rebuild(announce: Boolean) = request(announce, null)
+
+    private fun request(announce: Boolean, waiter: CompletableFuture<BuildResult>?) {
+        synchronized(roundLock) {
+            if (!active.get()) {
+                waiter?.complete(BuildResult.unavailable("发布器已被替换"))
+                return
+            }
+            val round = pending ?: Round().also { pending = it }
+            round.announce = round.announce || announce
+            if (waiter != null) round.waiters.add(waiter)
+            if (running) return
+            running = true
         }
-        val waiter = Waiter(roundSeq.get() + 1, CompletableFuture())
-        waiters.add(waiter)
-        rebuild(announce)
-        if (!active.get()) {
-            completeAllWaiters(BuildResult.unavailable("发布器已被替换"))
-        }
-        return waiter.future
+        schedule()
     }
 
-    /** 作废本实例：在途构建发现 active 为 false 后不再落盘，也不再覆盖对外快照。 */
+    private fun schedule() {
+        try {
+            plugin.scheduler().runAsyncNow { drain() }
+        } catch (error: Throwable) {
+            val failed = synchronized(roundLock) {
+                running = false
+                pending.also { pending = null }
+            }
+            val result = BuildResult.unavailable("无法排程合成：" + detail(error))
+            failed?.finish(result)
+            plugin.logger().warning(result.error())
+        }
+    }
+
+    private fun detail(error: Throwable) =
+        error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.name
+
+    private fun drain() {
+        try {
+            while (true) {
+                val round = synchronized(roundLock) {
+                    val next = pending ?: return
+                    pending = null
+                    inFlight = next
+                    next
+                }
+                try {
+                    buildLock.withLock {
+                        if (active.get()) build(round.announce)
+                    }
+                } catch (error: Throwable) {
+                    val message = detail(error)
+                    current.set(Publication(snapshot().failed(message), false))
+                    plugin.logger().severe("合成失败：" + message)
+                }
+                val result = synchronized(roundLock) {
+                    if (inFlight == null) return
+                    val result = if (active.get()) buildResult() else BuildResult.unavailable("发布器已被替换")
+                    inFlight = null
+                    result
+                }
+                round.finish(result)
+            }
+        } finally {
+            // 退出与新请求可能交错，交接时必须重新检查 pending。
+            val (aborted, restart) = synchronized(roundLock) {
+                val aborted = inFlight
+                inFlight = null
+                running = active.get() && pending != null
+                aborted to running
+            }
+            aborted?.finish(BuildResult.unavailable("合成意外终止"))
+            if (restart) schedule()
+        }
+    }
+
     fun supersede() {
-        active.set(false)
+        synchronized(publicationLock) { active.set(false) }
+        val rounds = synchronized(roundLock) {
+            listOfNotNull(inFlight, pending).also {
+                inFlight = null
+                pending = null
+                running = false
+            }
+        }
+        val failure = BuildResult.unavailable("发布器已被替换")
+        rounds.forEach { it.finish(failure) }
         fanoutRef.getAndSet(null)?.close()
-        completeAllWaiters(BuildResult.unavailable("发布器已被替换"))
     }
 
     /**
@@ -118,7 +195,8 @@ class PackPublisher(private val plugin: PackHost) {
         }
         val delivery = plugin.delivery() ?: return null
         fanoutRef.get()?.let { return it }
-        synchronized(this) {
+        synchronized(roundLock) {
+            if (!active.get()) return null
             fanoutRef.get()?.let { return it }
             val config = plugin.config()
             // 限速时一个包可能要下几十分钟，超时放宽到 1 小时，免得限速被当成下载失败。
@@ -152,155 +230,165 @@ class PackPublisher(private val plugin: PackHost) {
     @JvmOverloads
     fun diffReport(limit: Int = 20): List<String> = EntryManifest.report(plugin.config().outputDir(), limit)
 
-    /** 异步重建；同一时刻只允许一次。 */
-    fun rebuild(announce: Boolean) {
-        if (!active.get()) {
-            plugin.logger().info("发布器已被替换，忽略本次合成请求")
-            return
+    private fun build(announce: Boolean) {
+        val config = plugin.config()
+        val output = config.outputDir()
+        Files.createDirectories(output)
+        if (!cleaned) {
+            PublicationStaging.clean(output)
+            PublicationStaging.clean(plugin.dataFolder())
+            cleaned = true
         }
-        if (!running.compareAndSet(false, true)) {
-            pending.set(true)
-            if (announce) {
-                pendingAnnounce.set(true)
-            }
-            plugin.logger().info("已有一次合成在进行，本次请求排队等待")
-            return
-        }
-        val task = Runnable {
-            val round = roundSeq.incrementAndGet()
-            try {
-                build(announce, round)
-            } catch (error: Throwable) {
-                recordFailure(error, round)
-            } finally {
-                running.set(false)
-                if (pending.compareAndSet(true, false) && active.get()) {
-                    rebuild(pendingAnnounce.getAndSet(false))
-                }
-            }
-        }
+        val sources = (plugin.registry().ordered() + community.get()).filter { it.enabled() }
+        val temporary = mutableListOf<Path>()
+        fun staging(prefix: String): Path =
+            PublicationStaging.create(output, prefix, ".staging.zip").also { temporary.add(it) }
+
         try {
-            plugin.scheduler().runAsyncNow(task)
-        } catch (error: Throwable) {
-            // 调度不出去（插件已在关闭中）就不能让 running 卡死，也不能让等待者永远悬挂。
-            running.set(false)
-            val message = "无法排程合成：" + (error.message ?: error.javaClass.simpleName)
-            plugin.logger().warning(message)
-            completeAllWaiters(BuildResult.unavailable(message))
+            val fingerprint = SourceFingerprint.create().add(config.packFormat().toString()).add(config.description())
+            val included = linkedMapOf<String, String>()
+            val zips = sources.map { source ->
+                val id = source.id()
+                require(id !in included) { "来源 id 重复：$id" }
+                val file = source.file().toRealPath()
+                val copy = staging("source")
+                // 输入只读一遍，校验与合并使用同一份字节，即使调用方在构建期间替换文件。
+                val digest = MessageDigest.getInstance("SHA-1")
+                DigestInputStream(Files.newInputStream(file), digest).use {
+                    Files.copy(it, copy, StandardCopyOption.REPLACE_EXISTING)
+                }
+                val actual = Hashing.hex(digest.digest())
+                val declared = source.sha1()
+                require(declared.isNullOrBlank() || actual.equals(declared, ignoreCase = true)) {
+                    "来源 $id SHA-1 不匹配：声明 $declared，实际 $actual"
+                }
+                included[id] = actual
+                val priority = source.priority()
+                fingerprint.add(id).add(file.toString()).add(actual).add(priority.toString()).add(source.version())
+                ZipSource(id, true, copy, actual, priority, source.namespaces(), source.version())
+            }
+            val key = fingerprint.hex()
+            val (previous, success) = current.get()
+            val target = output.resolve("merged.zip")
+            if (key == lastFingerprint && success &&
+                (zips.isEmpty() || (Files.isRegularFile(target) &&
+                    Files.isRegularFile(channel.file(output, previous.sha1()))))) {
+                cleanRetired(output, previous.sha1())
+                return
+            }
+
+            val created = if (zips.isEmpty()) null else staging("merged")
+            val result = created?.let { merger().merge(zips, config.packFormat(), config.description(), it) }
+            result?.warnings()?.forEach { plugin.logger().warning(it) }
+            if (result != null && result.bytes() > config.maxBytes()) {
+                error("合成包 ${result.bytes()} 字节，超过 merge.max-bytes=${config.maxBytes()}")
+            }
+            val delivery = plugin.delivery() ?: error("下发器尚未就绪")
+            val sha1 = result?.sha1().orEmpty()
+            val url = if (result == null) "" else channel.url(delivery.baseUrl(), config.deliveryHttpPath(), sha1)
+            if (result != null && url.isBlank()) error("没有可用的下载地址，请检查 delivery.http.public-url")
+            val builtAt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+                .withZone(ZoneId.systemDefault()).format(Instant.now())
+            val immutable = if (result != null) channel.file(output, sha1) else null
+            val alias = created?.let {
+                require(Hashing.sha1Hex(it) == sha1) { "合成包 SHA-1 校验失败" }
+                staging("alias").also { copy -> Files.copy(it, copy, StandardCopyOption.REPLACE_EXISTING) }
+            }
+            val state = plugin.stateStore()
+            val changed = synchronized(publicationLock) {
+                if (!active.get()) return
+                if (created != null && immutable != null) {
+                    Files.createDirectories(immutable.parent)
+                    Files.move(created, immutable, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                }
+                val changed = if (alias == null) {
+                    // 撤销后即使状态写盘失败也不能重新开放旧资源。
+                    delivery.publish("", "")
+                    fanoutRef.getAndSet(null)?.close()
+                    try {
+                        delivery.remove(channel.uuid())
+                        Files.deleteIfExists(target)
+                        commit(sha1, builtAt)
+                    } catch (error: Exception) {
+                        current.set(Publication(PackSnapshot("", "", previous.version(), 0L, 0, builtAt,
+                            "", detail(error), previous.revision(), emptyMap()), false))
+                        throw error
+                    }
+                } else {
+                    val backup = if (Files.isRegularFile(target)) staging("backup").also {
+                        Files.copy(target, it, StandardCopyOption.REPLACE_EXISTING)
+                    } else null
+                    val activate = delivery.prepare(url, sha1)
+                    Files.move(alias, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    val committed = try {
+                        commit(sha1, builtAt)
+                    } catch (error: Throwable) {
+                        try {
+                            if (backup == null) Files.deleteIfExists(target)
+                            else Files.move(backup, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                        } catch (rollback: Exception) {
+                            plugin.logger().severe("恢复合成包别名失败：" + detail(rollback))
+                        }
+                        throw error
+                    }
+                    activate.run()
+                    committed
+                }
+                // 旧摘要已下线，旧队列的下载窗口不能阻塞新包，也不能再重试旧地址。
+                if (result != null && previous.ready() && sha1 != previous.sha1()) fanoutRef.getAndSet(null)?.close()
+                current.set(Publication(PackSnapshot(url, sha1, state.generation(), result?.bytes() ?: 0L,
+                    result?.entries() ?: 0, builtAt, result?.summary() ?: "无有效来源", "", state.revision(), included), true))
+                lastFingerprint = key
+                changed
+            }
+            if (!active.get()) return
+            try {
+                if (result != null && changed && announce) {
+                    announce(result)
+                }
+            } catch (exception: Exception) {
+                plugin.logger().warning("推送通知失败：" + exception.message)
+            }
+            cleanRetired(output, sha1)
+            try {
+                if (result != null && immutable != null) {
+                    EntryManifest.rotateAndWrite(output, immutable)
+                    ConflictReport.write(output, snapshot(), result)
+                }
+            } catch (exception: Exception) {
+                plugin.logger().warning("写入合成报告失败：" + exception.message)
+            }
+            plugin.logger().info("发布完成：第 ${state.generation()} 版 / ${sources.size} 个来源 / ${snapshot().summary()}")
+        } finally {
+            temporary.forEach { discard(it) }
         }
     }
 
-    private fun build(announce: Boolean, round: Int) {
-        val config = plugin.config()
-        // enabled: false 的来源保留在配置里用于展示，但不参与合成。
-        val sources = plugin.registry().ordered().filter { it.enabled() }.toMutableList()
-        sources.addAll(community.get())
-        if (sources.isEmpty()) {
-            recordFailure(IllegalStateException("还没有可用的来源（检查 sources 是否都是 enabled: false）"), round)
-            return
-        }
-        val outputDir = config.outputDir()
-        Files.createDirectories(outputDir)
-        val target = outputDir.resolve("merged.zip")
-        val fingerprint = fingerprintOf(sources, config)
-        if (fingerprint == lastFingerprint.get() && Files.isRegularFile(target) && Files.size(target) > 0L) {
-            plugin.logger().fine("输入未变，跳过重建（保持当前版本）")
-            completeWaiters(buildResult(), round)
-            return
-        }
-        // 跨实例串行化：reload 会换发布器，但输出目录只有一份，旧实例的在途构建不能与新实例同时写。
-        buildLock.lock()
-        var staging: Path? = null
+    private fun commit(sha1: String, builtAt: String): Boolean = try {
+        plugin.stateStore().commit(sha1, builtAt)
+    } catch (error: IOException) {
+        throw IOException("写入发布状态失败：" + detail(error), error)
+    }
+
+    private fun cleanRetired(output: Path, sha1: String) {
+        val directory = channel.directory(output)
+        if (!Files.isDirectory(directory)) return
         try {
-            if (!active.get()) {
-                plugin.logger().info("发布器已被替换，本次合成在开始前放弃")
-                return
+            Files.list(directory).use { files ->
+                files.filter { it.fileName.toString() != "$sha1.zip" && retiredName.matches(it.fileName.toString()) }
+                    .forEach { discard(it, retired = true) }
             }
-            // 每次构建独占一个临时文件，避免两次构建互相覆盖同一份 staging。
-            val created = Files.createTempFile(outputDir, "merged-", ".staging.zip")
-            staging = created
+        } catch (error: Exception) {
+            plugin.logger().warning("列出旧资源包失败：" + detail(error))
+        }
+    }
 
-            val zips = sources.map { source ->
-                ZipSource(source.id(), source.enabled(), source.file(), source.sha1(), source.priority(), source.namespaces(), source.version())
-            }
-            val result: MergeResult = merger().merge(zips, config.packFormat(), config.description(), created)
-            for (warning in result.warnings()) {
-                plugin.logger().warning(warning)
-            }
-
-            val maxBytes = config.maxBytes()
-            if (result.bytes() > maxBytes) {
-                throw IllegalStateException("合成包 " + result.bytes() + " 字节，超过 merge.max-bytes=" + maxBytes)
-            }
-            // 写目标前再确认一次：构建期间被 reload/onDisable 作废时，结果直接丢弃。
-            if (!active.get()) {
-                plugin.logger().info("发布器已被替换，丢弃本次合成结果")
-                return
-            }
-            // 合并器在写出的同时算好了 SHA-1，这里不再整包回读一遍。
-            val sha1 = result.sha1()
-            val builtAt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-                .withZone(ZoneId.systemDefault())
-                .format(Instant.now())
-            if (!active.get()) {
-                plugin.logger().info("发布器在写盘前被替换，丢弃本次合成结果")
-                return
-            }
-            Files.move(created, target, StandardCopyOption.REPLACE_EXISTING)
-            val changed = plugin.stateStore().commit(sha1, builtAt)
-            staging = null
-            // 包已经落盘：清单写失败只能告警，不能把这一版判成失败（否则 current 回滚、ETag 僵死）。
-            try {
-                EntryManifest.rotateAndWrite(outputDir, target)
-            } catch (exception: Exception) {
-                plugin.logger().warning("写入条目清单失败：" + (exception.message ?: exception.javaClass.simpleName))
-            }
-
-            val version = plugin.stateStore().generation()
-            val delivery = plugin.delivery()
-            val base = delivery?.baseUrl().orEmpty()
-            val url = if (base.isBlank()) {
-                plugin.logger().warning("没有可用的下载地址：delivery.http.enabled 关闭时需要手工设置 delivery.http.public-url")
-                ""
-            } else {
-                withVersion(base, version)
-            }
-            current.set(PackSnapshot(url, sha1, version, result.bytes(), result.entries(), builtAt, result.summary(), ""))
-            try {
-                ConflictReport.write(outputDir, current.get(), result)
-            } catch (exception: Exception) {
-                plugin.logger().warning("写入冲突报告失败：" + (exception.message ?: exception.javaClass.simpleName))
-            }
-            completeWaiters(buildResult(), round)
-            if (delivery == null) {
-                plugin.logger().warning("下发器还没有就绪，本次合成结果不会自动推送")
-            } else {
-                delivery.publish(url, sha1)
-            }
-            lastFingerprint.set(fingerprint)
-            plugin.logger().info(
-                "合成完成：第 " + version + " 版 / " + sources.size + " 个来源 / " + result.summary()
-                        + (if (url.isBlank()) " / 无下载地址" else " / " + url)
-            )
-            if (!changed) {
-                plugin.logger().info("内容与上一版一致，跳过重推")
-                return
-            }
-            try {
-                announce(result)
-            } catch (exception: Exception) {
-                plugin.logger().warning("推送通知失败：" + (exception.message ?: exception.javaClass.simpleName))
-            }
-        } finally {
-            val leftover = staging
-            if (leftover != null) {
-                try {
-                    Files.deleteIfExists(leftover)
-                } catch (ignored: IOException) {
-                    plugin.logger().warning("清理临时合成文件失败：" + leftover)
-                }
-            }
-            buildLock.unlock()
+    private fun discard(path: Path, retired: Boolean = false) {
+        try {
+            Files.deleteIfExists(path)
+        } catch (error: IOException) {
+            if (retired) plugin.logger().fine("旧资源包暂时无法删除，下轮重试：$path")
+            else plugin.logger().warning("清理文件失败：$path：" + detail(error))
         }
     }
 
@@ -314,7 +402,7 @@ class PackPublisher(private val plugin: PackHost) {
                 val sha1 = result.sha1()
                 val controller = fanout()
                 if (controller != null) {
-                // force 不看客户端已加载状态；摘要仍传当前包，便于回执配对。
+                    // force 不看客户端已加载状态；摘要仍传当前包，便于回执配对。
                     controller.enqueue(targets, result.sha1(), false, force = true)
                     plugin.logger().info("按 force 排队重推 " + targets.size + " 名玩家")
                 } else {
@@ -334,60 +422,12 @@ class PackPublisher(private val plugin: PackHost) {
         }
     }
 
-    /** 输入指纹：影响产物内容的配置 + 每个来源的元信息与文件大小/修改时间。 */
-    private fun fingerprintOf(sources: List<moe.nekomc.resourcepack.api.PackSource>, config: RpsConfig): String {
-        val fingerprint = SourceFingerprint.create()
-        fingerprint.add(config.packFormat().toString())
-        fingerprint.add(config.description())
-        sources.forEach { source ->
-            fingerprint.add(source.id())
-            fingerprint.add(source.enabled().toString())
-            fingerprint.add(source.priority().toString())
-            fingerprint.add(source.sha1())
-            fingerprint.add(source.version())
-            val file = source.file()
-            fingerprint.add(
-                if (Files.isRegularFile(file)) {
-                    Files.size(file).toString() + ":" + Files.getLastModifiedTime(file).toMillis()
-                } else {
-                    "missing"
-                }
-            )
-        }
-        return fingerprint.hex()
-    }
-
-    private fun recordFailure(error: Throwable, round: Int) {
-        val previous = current.get()
-        val detail = error.message ?: error.javaClass.simpleName
-        plugin.logger().severe("合成失败：" + detail)
-        current.set(previous.failed(detail))
-        completeWaiters(buildResult(), round)
-    }
-
-    /** 只完成本轮及更早的等待者；本轮之后登记的留给下一次构建。 */
-    private fun completeWaiters(result: BuildResult, round: Int) {
-        val iterator = waiters.iterator()
-        while (iterator.hasNext()) {
-            val waiter = iterator.next()
-            if (waiter.round <= round) {
-                iterator.remove()
-                waiter.future.complete(result)
-            }
-        }
-    }
-
-    private fun completeAllWaiters(result: BuildResult) {
-        while (true) {
-            val waiter = waiters.poll() ?: return
-            waiter.future.complete(result)
-        }
-    }
-
     private fun merger(): Merger =
         Mergers.rust(plugin.config(), plugin.engineConfig(), plugin.dataFolder(), plugin.logger())
 
     companion object {
+
+        private val retiredName = Regex("""[0-9a-f]{40}\.zip""")
 
         /** 跨实例串行化构建：reload 会换发布器，但输出目录只有一份。 */
         private val buildLock = ReentrantLock()

@@ -1,5 +1,7 @@
 package moe.nekomc.resourcepack.pack;
 
+import java.util.Map;
+
 /**
  * 一次合成包构建结果的快照，供状态展示和推送读取。
  *
@@ -13,7 +15,18 @@ public record PackSnapshot(
         int entries,
         String builtAt,
         String summary,
-        String error) {
+        String error,
+        long revision,
+        Map<String, String> includedSources) {
+
+    public PackSnapshot {
+        includedSources = includedSources == null ? Map.of() : Map.copyOf(includedSources);
+    }
+
+    public PackSnapshot(String url, String sha1, int version, long bytes, int entries,
+                        String builtAt, String summary, String error) {
+        this(url, sha1, version, bytes, entries, builtAt, summary, error, version, Map.of());
+    }
 
     /**
      * 兼容旧调用点的构造器：条目数未知时按 0 处理。
@@ -40,7 +53,7 @@ public record PackSnapshot(
      * <p>失败不会清空上一版，客户端仍可继续下载旧包。</p>
      */
     public PackSnapshot failed(String detail) {
-        return new PackSnapshot(url, sha1, version, bytes, entries, builtAt, summary, detail);
+        return new PackSnapshot(url, sha1, version, bytes, entries, builtAt, summary, detail, revision, includedSources);
     }
 
     /** 有可下发的地址与摘要。 */

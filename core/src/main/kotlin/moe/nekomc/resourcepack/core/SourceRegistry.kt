@@ -11,6 +11,7 @@ import moe.nekomc.resourcepack.api.PackSource
 class SourceRegistry {
 
     private val entries = LinkedHashMap<String, PackSource>()
+    private val dynamic = LinkedHashMap<String, PackSource>()
     private var revisionCounter = 0
 
     @Synchronized
@@ -39,14 +40,33 @@ class SourceRegistry {
     }
 
     @Synchronized
-    fun get(id: String?): PackSource? = if (id == null) null else entries[id]
+    fun replaceConfig(sources: List<PackSource>) {
+        entries.clear()
+        sources.forEach { entries[it.id()] = it }
+        revisionCounter++
+    }
 
     @Synchronized
-    fun all(): List<PackSource> = ArrayList(entries.values)
+    fun updateDynamic(upserts: Map<String, PackSource>, removals: Set<String>): Boolean {
+        val removed = dynamic.keys.removeAll(removals)
+        dynamic.putAll(upserts)
+        if (!removed && upserts.isEmpty()) return false
+        revisionCounter++
+        return true
+    }
+
+    @Synchronized
+    fun registered(): Map<String, PackSource> = LinkedHashMap(dynamic)
+
+    @Synchronized
+    fun get(id: String?): PackSource? = if (id == null) null else dynamic[id] ?: entries[id]
+
+    @Synchronized
+    fun all(): List<PackSource> = (entries + dynamic).values.toList()
 
     /** 层序：priority 小的先叠，大的后叠；同 priority 保持登记顺序。 */
     @Synchronized
-    fun ordered(): List<PackSource> = entries.values.sortedBy { it.priority() }
+    fun ordered(): List<PackSource> = all().sortedBy { it.priority() }
 
     /** 每次增删都会加一，用于判断"注册表是否真的变了"。 */
     @Synchronized
@@ -54,10 +74,11 @@ class SourceRegistry {
 
     @Synchronized
     fun clear() {
-        if (entries.isEmpty()) {
+        if (entries.isEmpty() && dynamic.isEmpty()) {
             return
         }
         entries.clear()
+        dynamic.clear()
         revisionCounter++
     }
 }

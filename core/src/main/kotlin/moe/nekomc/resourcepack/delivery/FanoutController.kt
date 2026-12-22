@@ -103,7 +103,7 @@ class FanoutController @JvmOverloads constructor(
         now: Long = clock(),
         force: Boolean = false,
     ) {
-        if (players.isEmpty()) {
+        if (players.isEmpty() || sha1.isBlank()) {
             return
         }
         val target = sha1.trim()
@@ -115,8 +115,9 @@ class FanoutController @JvmOverloads constructor(
             for (player in players) {
                 val resolved = delivery.resolve(player, target)
                 val resolvedSha1 = resolved.sha1()
+                if (resolvedSha1.isBlank()) continue
                 val current = inflight[player]
-                if (current != null && (resolvedSha1.isEmpty() || current.sha1 == resolvedSha1)) {
+                if (current != null && current.sha1 == resolvedSha1) {
                     dropped++
                     continue
                 }
@@ -192,6 +193,13 @@ class FanoutController @JvmOverloads constructor(
                 }
                 else -> Unit
             }
+        }
+    }
+
+    /** 释放无法再归属回执的轮次，不消费排队中的新目标。 */
+    fun abandon(player: UUID) {
+        synchronized(lock) {
+            if (inflight.remove(player) != null) dropped++
         }
     }
 
