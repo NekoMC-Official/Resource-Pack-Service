@@ -9,6 +9,9 @@ public record MergeGuards(List<String> paths, String conflict, Integer target) {
     public MergeGuards {
         paths = List.copyOf(paths);
         if (paths.stream().anyMatch(String::isBlank)) throw new IllegalArgumentException("merge.protect-paths 包含空路径");
+        if (paths.stream().anyMatch(path -> path.contains("\\"))) {
+            throw new IllegalArgumentException("merge.protect-paths 必须使用 / 分隔路径");
+        }
         if (!"warn".equals(conflict) && !"error".equals(conflict)) {
             throw new IllegalArgumentException("merge.protected-conflict 必须是 warn 或 error");
         }

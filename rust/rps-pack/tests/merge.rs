@@ -1210,3 +1210,58 @@ fn cli_repeated_paths_and_target_reject_invalid_layers() {
         assert!(error.contains("extra") && error.contains(reason), "{error}");
     }
 }
+
+#[test]
+fn minor_intersection_must_be_nonempty_and_survive_output() {
+    let dir = work("minor-intersection");
+    let out = dir.join("out.zip");
+    let a = dir.join("a.zip");
+    let b = dir.join("b.zip");
+    let write = |path: &Path, low, high| {
+        let meta = serde_json::json!({"pack":{"min_format":[97,low],"max_format":[97,high]}});
+        write_zip(path, &[("pack.mcmeta", meta.to_string().as_bytes())]);
+    };
+    let mut req = request(vec![source("left", &a, 0), source("right", &b, 1)]);
+    req.target_format = Some(97);
+    write(&a, 0, 2);
+    write(&b, 5, 9);
+    let error = merge(&req, &dir, &out).unwrap_err().to_string();
+    assert!(
+        error.contains("无交集") && error.contains("[97,2]") && error.contains("[97,5]"),
+        "{error}"
+    );
+    assert!(!out.exists());
+    write(&a, 1, 5);
+    write(&b, 3, 8);
+    let (_, entries) = merge_ok(&req, &dir, &out);
+    let meta: serde_json::Value =
+        serde_json::from_slice(entry(&entries, "pack.mcmeta").unwrap()).unwrap();
+    assert_eq!(meta["pack"]["min_format"], serde_json::json!([97, 3]));
+    assert_eq!(meta["pack"]["max_format"], serde_json::json!([97, 5]));
+    rps_pack::mcmeta::check_target(&meta, "out", 97).unwrap();
+}
+
+#[test]
+fn protected_paths_are_case_sensitive_and_backslashes_are_rejected() {
+    let dir = work("canonical-paths");
+    let a = dir.join("a.zip");
+    let b = dir.join("b.zip");
+    let path = "assets/demo/Items/x.json";
+    write_source(&a, 97, None, &[(path, b"a")]);
+    write_source(&b, 97, None, &[(path, b"b")]);
+    let mut req = request(vec![source("a", &a, 0), source("b", &b, 1)]);
+    req.protected_conflict = Some(rps_pack::model::ProtectedConflict::Error);
+    req.protect_paths = vec!["assets/*/items/*.json".into()];
+    let out = dir.join("out.zip");
+    assert_eq!(merge(&req, &dir, &out).unwrap().conflicts.len(), 1);
+    req.protect_paths.push("assets/*/Items/*.json".into());
+    assert!(
+        merge(&req, &dir, &out)
+            .unwrap_err()
+            .to_string()
+            .contains(path)
+    );
+    write_source(&b, 97, None, &[(r"assets\demo\items\x.json", b"b")]);
+    let error = merge(&req, &dir, &out).unwrap_err().to_string();
+    assert!(error.contains("反斜杠"), "{error}");
+}

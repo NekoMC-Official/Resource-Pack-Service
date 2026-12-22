@@ -45,6 +45,12 @@ class RustPackMergerTest {
     }
 
     @Test
+    void rejectsNonCanonicalGuardPaths() {
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new MergeGuards(List.of("assets\\*/items/*.json"), "error", 97));
+    }
+
+    @Test
     void sharedMultilayerFixtures(@TempDir Path dir) throws IOException {
         Path root = Path.of("../rust/rps-pack/tests/fixtures/multilayer");
         var manifest = JsonParser.parseString(Files.readString(root.resolve("MANIFEST.json"))).getAsJsonObject();
