@@ -12,6 +12,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -20,6 +21,7 @@ import moe.nekomc.resourcepack.api.BuildResult
 import moe.nekomc.resourcepack.core.Hashing
 import moe.nekomc.resourcepack.core.PublicationStaging
 import moe.nekomc.resourcepack.core.ZipSource
+import moe.nekomc.resourcepack.delivery.ChannelDelivery
 import moe.nekomc.resourcepack.delivery.FanoutController
 import moe.nekomc.resourcepack.merge.MergeResult
 import moe.nekomc.resourcepack.merge.Merger
@@ -54,6 +56,7 @@ class PackPublisher(private val plugin: PackHost) {
     private val roundLock = Any()
     private val publicationLock = Any()
     private val earlyJoins = mutableSetOf<UUID>()
+    private val batched = ConcurrentHashMap.newKeySet<UUID>()
     private var running = false
     private var pending: Round? = null
     private var inFlight: Round? = null
@@ -100,12 +103,14 @@ class PackPublisher(private val plugin: PackHost) {
 
     fun communitySources(): List<ZipSource> = community.get()
 
-    /** 首次发布可能晚于进服延迟。记录玩家，避免 notify 或 none 模式漏推。 */
-    fun join(player: UUID): Boolean = synchronized(earlyJoins) {
+    /** 批次等待期间，首建和 force 广播均由本次进服覆盖。 */
+    internal fun join(player: UUID, batch: Boolean): Boolean = synchronized(earlyJoins) {
         val snapshot = snapshot()
         if (!active.get()) return false
+        if (batch && (snapshot.ready() || snapshot.revision() == 0L)) batched.add(player)
         if (snapshot.ready()) {
-            fanout()?.enqueue(listOf(player), snapshot.sha1(), true)
+            val controller = fanout()
+            if (!batch) controller?.enqueue(listOf(player), snapshot.sha1(), true)
             return true
         }
         // 等待首建补推不代表本服已有可用包，受管 UUID 仍须先撤回。
@@ -113,11 +118,26 @@ class PackPublisher(private val plugin: PackHost) {
         false
     }
 
+    internal fun dispatchJoin(player: UUID, delivery: ChannelDelivery) {
+        synchronized(publicationLock) {
+            if (player !in batched) return
+            try {
+                if (active.get() && snapshot().ready()) fanout()?.pushJoin(player, delivery)
+            } finally {
+                batched.remove(player)
+                fanoutOrNull()?.releaseJoin(player)
+            }
+        }
+    }
+
     /** 旧发布器已停用，新发布器尚未激活，进退服与重载由通道管理器串行处理。 */
     internal fun inheritEarlyJoins(previous: PackPublisher) {
         synchronized(previous.earlyJoins) {
             synchronized(earlyJoins) {
                 earlyJoins.addAll(previous.earlyJoins)
+                earlyJoins.addAll(previous.batched)
+                batched.addAll(previous.batched)
+                previous.batched.clear()
                 previous.earlyJoins.clear()
             }
         }
@@ -126,6 +146,7 @@ class PackPublisher(private val plugin: PackHost) {
     fun playerLeft(player: UUID) {
         synchronized(earlyJoins) {
             earlyJoins.remove(player)
+            batched.remove(player)
             fanoutOrNull()?.playerLeft(player)
         }
     }
@@ -251,6 +272,7 @@ class PackPublisher(private val plugin: PackHost) {
                 config.deliveryFanoutRamp(),
                 pendingTimeoutMs = pendingTimeout,
             )
+            created.batched = batched
             fanoutRef.set(created)
             return created
         }

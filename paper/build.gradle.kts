@@ -18,6 +18,7 @@ dependencies {
     testImplementation("com.google.code.gson:gson:2.15.0")
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
+    testImplementation("org.mockito:mockito-core:5.22.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

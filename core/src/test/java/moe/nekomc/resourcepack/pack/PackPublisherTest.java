@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,9 +39,11 @@ import moe.nekomc.resourcepack.core.Hashing;
 import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
+import moe.nekomc.resourcepack.delivery.ChannelDelivery;
 import moe.nekomc.resourcepack.delivery.PackDelivery;
 import moe.nekomc.resourcepack.delivery.PackHttpServer;
 import moe.nekomc.resourcepack.delivery.PackReceipts;
+import moe.nekomc.resourcepack.delivery.PackTarget;
 import moe.nekomc.resourcepack.merge.RustPackServe;
 import moe.nekomc.resourcepack.platform.ConfigSource;
 import moe.nekomc.resourcepack.platform.PlayerRef;
@@ -68,23 +71,28 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     private final Publication publication = new Publication();
     private CountDownLatch commitWindow;
     private String preparedUrl;
+    private final List<Runnable> timers = new ArrayList<>();
+    private final UUID online = UUID.randomUUID();
 
     @BeforeEach
     void start() throws IOException {
-        ConfigSource defaults = (ConfigSource) Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[]{ConfigSource.class}, (proxy, method, args) -> switch (method.getName()) {
-                    case "getMapList" -> List.of();
-                    case "isSet" -> false;
-                    case "get" -> null;
-                    default -> args[1];
-                });
-        config = RpsConfig.load(defaults, dir, null);
+        config = RpsConfig.load(settings(Map.of()), dir, null);
         state = new StateStore(dir.resolve("state.json"));
         Path output = Files.createDirectories(config.outputDir());
         Files.writeString(output.resolve("merged.zip"), "stale");
         http = new PackHttpServer(output.resolve("merged.zip"), "localhost", 0,
                 config.deliveryHttpPath(), 8, 0, config.serveBeforeReady());
         http.start();
+    }
+
+    private ConfigSource settings(Map<String, Object> values) {
+        return (ConfigSource) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{ConfigSource.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getMapList" -> List.of();
+                    case "isSet" -> values.containsKey(args[0]);
+                    case "get" -> values.get(args[0]);
+                    default -> values.getOrDefault(args[0], args[1]);
+                });
     }
 
     @AfterEach
@@ -359,6 +367,102 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
 
     @Test
+    void pendingJoinFollowsUuidAndLatestPublicationUntilThePlayerCallback() throws Exception {
+        var sent = new ArrayList<String>();
+        var callbacks = new ArrayList<Runnable>();
+        var values = new java.util.HashMap<String, Object>();
+        values.put("channels", Map.of("a", Map.of(), "b", Map.of(), "late", Map.of()));
+        for (var id : List.of("a", "b", "late")) values.put("channels." + id, Map.of());
+        values.put("watch.enabled", false);
+        values.put("delivery.http.enabled", false);
+        values.put("delivery.http.public-url", baseUrl());
+        values.put("delivery.fanout.jitter-ms", 0);
+        values.put("delivery.fanout.max-concurrent", 1);
+        values.put("channels.default.push-mode", "force");
+        values.put("reconcile.managed-channels", List.of("a", "b", "late"));
+        try (var manager = new ChannelManager(this)) {
+            Runnable reload = () -> manager.reload(RpsConfig.loadChannels(settings(values), dir, null), engineConfig(),
+                    (runtime, server) -> new ChannelDelivery() {
+                        final Publication publication = new Publication();
+                        public PackTarget current() { return publication.current(); }
+                        public String baseUrl() { return PackPublisherTest.this.baseUrl(); }
+                        public Runnable prepare(String url, String sha) { return publication.prepare(null, url, sha); }
+                        public PackTarget resolve(UUID player, String sha) { return current(); }
+                        public int pushNow(UUID player, PackTarget current, PackTarget target) {
+                            assertSame(current(), current);
+                            assertEquals(online, player);
+                            sent.add(runtime.getChannel().id() + ":" + target.sha1());
+                            return 1;
+                        }
+                        public int push(UUID player, boolean force) {
+                            sent.add(runtime.getChannel().id() + ":" + force);
+                            return 1;
+                        }
+                        public PackStatus status(UUID player) { return PackStatus.UNKNOWN; }
+                        public void setWatermark(moe.nekomc.resourcepack.delivery.WatermarkService service) {}
+                        public void close() {}
+                    }, uuid -> fail());
+            reload.run();
+            var source = ZipSource.of("layer", zip("first"), 1);
+            var service = manager.service();
+            for (var id : List.of("default", "a", "b")) {
+                assertTrue(service.channel(id).batchAndRebuildAsync(List.of(source), Set.of(), false).get().ok());
+            }
+            var left = UUID.randomUUID();
+            manager.join(left, uuid -> fail(), callbacks::add);
+            manager.quit(left);
+            manager.join(online, uuid -> fail(), callbacks::add);
+            assertEquals(1, timers.size());
+            timers.getFirst().run();
+            assertEquals(1, callbacks.size());
+            manager.quit(online);
+            var popped = new ArrayList<UUID>();
+            manager.join(online, popped::add, callbacks::add);
+            callbacks.removeFirst().run();
+            assertTrue(sent.isEmpty());
+            timers.getFirst().run();
+            timers.getFirst().run();
+            assertEquals(1, callbacks.size());
+            var primary = manager.primary().getPublisher();
+            primary.fanout().enqueue(List.of(UUID.randomUUID()), primary.snapshot().sha1(), false);
+            timers.getLast().run();
+            assertTrue(sent.isEmpty());
+            assertEquals(2, primary.fanout().stats().getQueued());
+
+            values.put("channels.a.prompt", "changed");
+            var old = manager.all().stream().filter(r -> r.getChannel().id().equals("a")).findFirst().orElseThrow();
+            reload.run();
+            assertFalse(old.getPublisher().isActive());
+            var a = service.channel("a").rebuildAsync(false).get();
+            assertTrue(a.ok(), a.error());
+            assertTrue(service.channel("b").batchAndRebuildAsync(List.of(), Set.of("layer"), false).get().empty());
+            zip("second");
+            var latest = service.rebuildAsync(true).get();
+            assertTrue(latest.ok(), latest.error());
+            assertEquals(1, timers.size());
+            callbacks.removeFirst().run();
+            assertEquals(Set.of(service.channel("b").packUuid(), service.channel("late").packUuid()), Set.copyOf(popped));
+            assertEquals(List.of("default:" + latest.sha1(), "a:" + a.sha1()), sent);
+            assertTrue(service.channel("late").batchAndRebuildAsync(List.of(source), Set.of(), false).get().ok());
+            timers.forEach(Runnable::run);
+            assertEquals("late:false", sent.getLast());
+            zip("third");
+            assertTrue(service.rebuildAsync(true).get().ok());
+            timers.forEach(Runnable::run);
+            assertEquals("default:true", sent.getLast());
+            assertEquals(4, sent.size());
+            manager.quit(online);
+            for (var runtime : manager.all()) {
+                var controller = runtime.getPublisher().fanoutOrNull();
+                if (controller == null) continue;
+                assertEquals(0, controller.stats().getQueued());
+                assertEquals(0, controller.stats().getInflight());
+            }
+        }
+        assertTrue(timers.isEmpty());
+    }
+
+    @Test
     void pushCommandStopsBeforeFanoutForEmptyPublication() throws Exception {
         assertTrue(publisher.rebuildAsync(false).get().empty());
         var host = (CommandHost) Proxy.newProxyInstance(getClass().getClassLoader(),
@@ -572,7 +676,10 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
     public Scheduler scheduler() { return this; }
     public Cancellable runAsyncNow(Runnable task) { worker.execute(task); return () -> {}; }
-    public Cancellable runAsyncTimer(long delay, long interval, Runnable task) { throw new AssertionError(); }
+    public Cancellable runAsyncTimer(long delay, long interval, Runnable task) {
+        timers.add(task);
+        return () -> timers.remove(task);
+    }
     public PackDelivery delivery() { return this; }
     public String baseUrl() { return "http://localhost:" + http.port() + http.urlPath(); }
     public Runnable prepare(String url, String sha1) {
@@ -592,7 +699,7 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     public int push(UUID player, boolean force) { throw new AssertionError(); }
     public List<PlayerRef> onlinePlayers() {
         return List.of(new PlayerRef() {
-            public UUID uniqueId() { return UUID.randomUUID(); }
+            public UUID uniqueId() { return online; }
             public String name() { return "test"; }
             public void sendMessage(String message) { notices++; }
         });

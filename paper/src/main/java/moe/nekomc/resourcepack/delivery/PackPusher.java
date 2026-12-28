@@ -233,6 +233,20 @@ public final class PackPusher implements Listener, ChannelDelivery {
         if (online == null || !online.isOnline()) {
             return 0;
         }
+        var resolved = new PackTarget(target, targetSha1);
+        online.getScheduler().execute(plugin, () -> sendNow(online, current, resolved), null, 1L);
+        return 1;
+    }
+
+    @Override
+    public int pushNow(UUID player, PackTarget current, PackTarget target) {
+        return sendNow(Bukkit.getPlayer(player), current, target);
+    }
+
+    private int sendNow(Player online, PackTarget current, PackTarget target) {
+        if (online == null || !online.isOnline() || current != publication.current() || !runtime.getPublisher().isActive()) return 0;
+        UUID player = online.getUniqueId();
+        String targetSha1 = target.sha1();
         byte[] hash = Sha1Hex.toBytes(targetSha1);
         // provider.announce-required 决定是否把“必需”标记交给客户端：
         //   false（默认）——客户端只当可选包（Yes/No），拒绝后由服务端按 provider.required 断开，
@@ -241,16 +255,13 @@ public final class PackPusher implements Listener, ChannelDelivery {
         //            拒绝时客户端会先用它自己的文案断开，reject-message 只作服务端兜底。
         boolean needed = announceRequired;
         String hint = prompt;
-        online.getScheduler().execute(plugin, () -> {
-            if (!online.isOnline() || current != publication.current() || !runtime.getPublisher().isActive()) return;
-            receipts.send(player, online, current, targetSha1, route(online, current), () -> {
-                WatermarkService service = watermark;
-                if (service != null) service.record(player, online.getName(), targetSha1);
-                online.addResourcePack(channel.uuid(), target, hash, hint, needed);
-                statuses.record(player, online.getName(), PackStatus.PENDING, targetSha1);
-                fire(online, PackStatus.PENDING, targetSha1);
-            });
-        }, null, 1L);
+        receipts.send(player, online, current, targetSha1, route(online, current), () -> {
+            WatermarkService service = watermark;
+            if (service != null) service.record(player, online.getName(), targetSha1);
+            online.addResourcePack(channel.uuid(), target.url(), hash, hint, needed);
+            statuses.record(player, online.getName(), PackStatus.PENDING, targetSha1);
+            fire(online, PackStatus.PENDING, targetSha1);
+        });
         return 1;
     }
 
@@ -284,7 +295,13 @@ public final class PackPusher implements Listener, ChannelDelivery {
         if (!"default".equals(channel.id())) return;
         Player player = event.getPlayer();
         player.getScheduler().execute(plugin, () -> {
-            if (player.isOnline()) plugin.channels().join(player.getUniqueId(), player::removeResourcePack);
+            if (player.isOnline()) plugin.channels().join(player.getUniqueId(), player::removeResourcePack,
+                    batch -> {
+                        if (!player.getScheduler().execute(plugin, () -> {
+                            if (player.isOnline()) batch.run();
+                            else batch.cancel();
+                        }, batch::cancel, 1L)) batch.cancel();
+                    });
         }, null, Math.max(1L, joinDelayTicks));
     }
 

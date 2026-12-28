@@ -219,14 +219,15 @@ public final class FabricPackDelivery implements ChannelDelivery {
     }
 
     private PackReceipts.Route route(ServerPlayer player, PackTarget target) {
+        UUID id = player.getUUID();
         var connection = player.connection;
         return new PackReceipts.Route(
-                () -> !closed && (target == null || publication.current() == target),
+                () -> !closed && platform.player(id, connection) != null
+                        && (target == null || publication.current() == target),
                 () -> connection.send(new ClientboundResourcePackPopPacket(Optional.of(channel.uuid()))),
                 task -> platform.runOnServerLater(task, PackReceipts.TIMEOUT_TICKS),
                 required ? () -> {
-                    ServerPlayer online = platform.player(player.getUUID());
-                    if (!closed && online != null && online.connection == connection) {
+                    if (!closed && platform.player(id, connection) != null) {
                         connection.disconnect(MiniMessages.parse(PackReceipts.RECONNECT));
                     }
                 } : null);
@@ -236,29 +237,38 @@ public final class FabricPackDelivery implements ChannelDelivery {
         PackTarget current = publication.current();
         if (current.sha1().isBlank() || (!current.sha1().equals(targetSha1)
                 && (watermark == null || watermark.find(targetSha1) == null))) return 0;
+        var player = platform.player(playerId);
+        if (player == null || closed) return 0;
+        var connection = player.connection;
+        var resolved = new PackTarget(target, targetSha1);
+        platform.runOnServer(() -> {
+            if (platform.player(playerId, connection) != null) pushNow(playerId, current, resolved);
+        });
+        return 1;
+    }
+
+    @Override
+    public int pushNow(UUID playerId, PackTarget current, PackTarget target) {
+        if (closed || current != publication.current()) return 0;
+        ServerPlayer online = platform.player(playerId);
+        if (online == null) {
+            runtime.getPublisher().playerLeft(playerId);
+            return 0;
+        }
+        String targetSha1 = target.sha1();
         Optional<net.minecraft.network.chat.Component> hint =
             prompt.isBlank() ? Optional.empty() : Optional.of(MiniMessages.parse(prompt));
-        boolean needed = announceRequired;
-        platform.runOnServer(() -> {
-            if (closed || current != publication.current()) return;
-            ServerPlayer online = platform.player(playerId);
-            if (online == null) {
-                var publisher = runtime.getPublisher();
-                var controller = publisher == null ? null : publisher.fanoutOrNull();
-                if (controller != null) {
-                    controller.playerLeft(playerId);
-                }
-                return;
-            }
-            receipts.send(playerId, online.connection, current, targetSha1, route(online, current), () -> {
-                WatermarkService service = watermark;
-                String name = online.getGameProfile().name();
-                if (service != null) service.record(playerId, name, targetSha1);
-                platform.logger().info(LOG_PREFIX + "向玩家 " + name + " 推送资源包（必装提示=" + needed + "）：" + target);
-                online.connection.send(new ClientboundResourcePackPushPacket(channel.uuid(), target, targetSha1, needed, hint));
-                statuses.record(playerId, name, PackStatus.PENDING, targetSha1);
-                platform.statusChanged(playerId, name, PackStatus.PENDING, targetSha1);
-            });
+        var connection = online.connection;
+        receipts.send(playerId, connection, current, targetSha1, route(online, current), () -> {
+            var player = platform.player(playerId, connection);
+            if (player == null) return;
+            WatermarkService service = watermark;
+            String name = player.getGameProfile().name();
+            if (service != null) service.record(playerId, name, targetSha1);
+            platform.logger().info(LOG_PREFIX + "向玩家 " + name + " 推送资源包（必装提示=" + announceRequired + "）：" + target.url());
+            connection.send(new ClientboundResourcePackPushPacket(channel.uuid(), target.url(), targetSha1, announceRequired, hint));
+            statuses.record(playerId, name, PackStatus.PENDING, targetSha1);
+            platform.statusChanged(playerId, name, PackStatus.PENDING, targetSha1);
         });
         return 1;
     }
@@ -296,11 +306,13 @@ public final class FabricPackDelivery implements ChannelDelivery {
             return;
         }
         UUID id = player.getUUID();
-        String name = player.getGameProfile().name();
-        if (!channel.uuid().equals(pushId)) return;
-        if (closed || platform.player(id) != player) return;
+        if (closed || !channel.uuid().equals(pushId)) return;
+        var connection = player.connection;
+        var current = platform.player(id, connection);
+        if (current == null) return;
+        String name = current.getGameProfile().name();
         PackStatus mapped = mapStatus(action);
-        var attempt = receipts.receive(id, player.connection, publication.current(), mapped);
+        var attempt = receipts.receive(id, connection, publication.current(), mapped);
         if (attempt == null) return;
         String sha1 = attempt.sha1();
         statuses.record(id, name, mapped, sha1);
@@ -311,9 +323,9 @@ public final class FabricPackDelivery implements ChannelDelivery {
             if (controller != null) controller.abandon(id);
             platform.logger().warning(LOG_PREFIX + "玩家 " + name + " 未加载必装资源包：" + action);
             platform.runOnServerLater(() -> {
-                ServerPlayer online = platform.player(id);
-                if (online != null && !closed && receipts.current(id, online.connection, publication.current(), attempt)) {
-                    online.connection.disconnect(MiniMessages.parse(rejectMessage));
+                if (!closed && platform.player(id, connection) != null
+                        && receipts.current(id, connection, publication.current(), attempt)) {
+                    connection.disconnect(MiniMessages.parse(rejectMessage));
                 }
             }, 1);
             return;
@@ -332,7 +344,7 @@ public final class FabricPackDelivery implements ChannelDelivery {
             case DECLINED -> {
                 if (statusFeedback) {
                     platform.logger().info(LOG_PREFIX + "玩家 " + name + " 拒绝了资源包");
-                    player.sendSystemMessage(MiniMessages.parse(LOG_PREFIX + "你拒绝了资源包，可在选项里重新启用"));
+                    current.sendSystemMessage(MiniMessages.parse(LOG_PREFIX + "你拒绝了资源包，可在选项里重新启用"));
                 } else {
                     platform.logger().fine(LOG_PREFIX + "玩家 " + name + " 拒绝了资源包");
                 }
