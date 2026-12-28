@@ -52,7 +52,7 @@ public final class BundledRust {
             logger.warning("读取内置 " + resource + " 失败：" + error.getMessage());
             return null;
         }
-        Path binDir = dataFolder.resolve("bin");
+        Path binDir = dataFolder.toAbsolutePath().normalize().resolve("bin");
         Path target = binDir.resolve(name);
         try {
             if (Files.isRegularFile(target) && Files.size(target) == payload.length

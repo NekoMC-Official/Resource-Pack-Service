@@ -16,7 +16,7 @@ object Mergers {
 
     @JvmStatic
     fun rust(config: RpsConfig, engine: EngineConfig, dataFolder: Path, logger: Logger): Merger {
-        var binary = engine.rustBinary()
+        var binary = engine.rustBinary().toAbsolutePath().normalize()
         if (!Files.isRegularFile(binary)) {
             val bundled = BundledRust.ensure(dataFolder, logger)
             if (bundled == null) {

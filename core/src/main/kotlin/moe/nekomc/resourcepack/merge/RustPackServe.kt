@@ -1,9 +1,9 @@
 package moe.nekomc.resourcepack.merge
 
 import com.google.gson.JsonObject
+import java.io.IOException
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 
 /** 常驻 rps-pack 会话池：按可执行文件路径复用进程，失败后短期冷却再重试。 */
 object RustPackServe {
@@ -11,9 +11,7 @@ object RustPackServe {
     /** 失败后的冷却时长：期间直接走一次性进程，到点后允许重新尝试常驻会话。 */
     private const val RETRY_MILLIS = 60_000L
 
-    private val sessions = ConcurrentHashMap<Path, RustPackServeSession>()
-    private val retryAt = ConcurrentHashMap<Path, Long>()
-    private val failures = ConcurrentHashMap<Path, AtomicInteger>()
+    private val sessions = ConcurrentHashMap<Path, Slot>()
 
     init {
         Runtime.getRuntime().addShutdownHook(Thread({
@@ -25,44 +23,65 @@ object RustPackServe {
     @JvmStatic
     fun call(binary: Path, workDir: Path, frame: JsonObject, timeoutMs: Int): JsonObject? {
         val key = binary.toAbsolutePath().normalize()
-        val until = retryAt[key]
-        if (until != null && System.currentTimeMillis() < until) {
-            return null
+        return sessions.computeIfAbsent(key) { Slot() }.call(frame, timeoutMs) {
+            RustPackServeSession.start(key, workDir.toAbsolutePath().normalize())
         }
-        val session = try {
-            sessions.computeIfAbsent(key) {
-                RustPackServeSession.start(it, workDir.toAbsolutePath().normalize())
+    }
+
+    /** 同一二进制的取用、换进程和冷却一起串行，避免并发请求误关刚重建的会话。 */
+    internal class Slot {
+        @Volatile
+        var session: RustPackServeSession? = null
+            private set
+        private var retryAt = 0L
+        private var closed = false
+
+        @Synchronized
+        fun close() {
+            closed = true
+            session?.close()
+            session = null
+        }
+
+        @Synchronized
+        fun call(frame: JsonObject, timeoutMs: Int, start: () -> RustPackServeSession): JsonObject? {
+            if (closed || System.currentTimeMillis() < retryAt) return null
+            val cached = session
+            if (cached != null) {
+                var disconnected = !cached.isAlive
+                try {
+                    if (!disconnected) return cached.call(frame, timeoutMs)
+                } catch (_: IOException) {
+                    // 只重放已断开的旧管道；超时、中断等不能当作空闲退出。
+                    disconnected = !cached.isAlive
+                }
+                cached.close()
+                session = null
+                if (!disconnected) return null
             }
-        } catch (error: Exception) {
-            coolDown(key, "启动常驻会话失败", error)
-            return null
-        }
-        return try {
-            val result = session.call(frame, timeoutMs)
-            retryAt.remove(key)
-            failures.remove(key)
-            result
-        } catch (error: Exception) {
-            close(key)
-            coolDown(key, "常驻会话调用失败", error)
-            null
+
+            return try {
+                val fresh = start()
+                session = fresh
+                val result = fresh.call(frame, timeoutMs)
+                retryAt = 0L
+                result
+            } catch (error: Exception) {
+                val what = if (session == null) "启动常驻会话失败" else "常驻会话调用失败"
+                session?.close()
+                session = null
+                if (retryAt == 0L) {
+                    System.err.println("[资源包] $what，$RETRY_MILLIS ms 内改用一次性进程：${error.message}")
+                }
+                retryAt = System.currentTimeMillis() + RETRY_MILLIS
+                null
+            }
         }
     }
 
     /** 当前存活的常驻会话数，供测试确认复用而不是每次新建。 */
     @JvmStatic
-    fun activeSessions(): Int = sessions.size
-
-    /** 记下冷却截止时间；只告警第一次，避免每帧刷日志。 */
-    private fun coolDown(key: Path, what: String, error: Exception) {
-        retryAt[key] = System.currentTimeMillis() + RETRY_MILLIS
-        val count = failures.computeIfAbsent(key) { AtomicInteger() }.incrementAndGet()
-        if (count == 1) {
-            System.err.println(
-                "[资源包] " + what + "，" + RETRY_MILLIS + " ms 内改用一次性进程：" + error.message
-            )
-        }
-    }
+    fun activeSessions(): Int = sessions.values.count { it.session?.isAlive == true }
 
     @JvmStatic
     fun close(binary: Path) {
@@ -70,8 +89,7 @@ object RustPackServe {
     }
 
     private fun closeAll() {
-        for (key in sessions.keys.toList()) {
-            close(key)
-        }
+        // JVM 退出时直接关闭管道，不等待在途请求超时。
+        for (slot in sessions.values) slot.session?.close()
     }
 }

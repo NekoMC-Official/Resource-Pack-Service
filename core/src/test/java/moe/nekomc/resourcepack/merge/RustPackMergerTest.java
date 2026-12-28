@@ -23,7 +23,10 @@ import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.pack.EntryManifest;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.AnnotatedElementContext;
+import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.io.TempDirFactory;
 
 /** rps-pack 的行为契约：层序、JSON 合并、去重、确定性、缺二进制时的报错。 */
 class RustPackMergerTest {
@@ -46,6 +49,46 @@ class RustPackMergerTest {
 
     private static RustPackMerger merger() {
         return new RustPackMerger(requireBinary(), Path.of(".").toAbsolutePath(), 60_000, "override", true, "off", "");
+    }
+
+    @Test
+    void oneShotUsesAbsoluteCommandAndDirectory() {
+        Path work = Path.of("sub", ".", "data");
+        Path binary = work.resolve("bin/../bin/rps-pack");
+        var merger = new RustPackMerger(binary, work, 5_000, "override", true, "off", "");
+        var builder = merger.oneShot(work.resolve("out.zip").toAbsolutePath());
+        assertEquals(binary.toAbsolutePath().normalize().toString(), builder.command().getFirst());
+        assertEquals(work.toAbsolutePath().normalize(), builder.directory().toPath());
+    }
+
+    // Windows 的默认临时目录可能与工作目录不在同一盘，无法构造相对路径。
+    static class LocalTemp implements TempDirFactory {
+        @Override
+        public Path createTempDirectory(AnnotatedElementContext element, ExtensionContext context) throws IOException {
+            return Files.createTempDirectory(Path.of("build").toAbsolutePath(), "one-shot-");
+        }
+    }
+
+    @Test
+    void relativeBinaryRunsOneShotAfterServeStartupFailure(@TempDir(factory = LocalTemp.class) Path dir)
+            throws IOException {
+        Path source = requireBinary();
+        Path work = Path.of("").toAbsolutePath().relativize(dir).resolve("sub/data");
+        Path binary = Files.copy(source, Files.createDirectories(work.resolve("bin")).resolve(source.getFileName()));
+        assertTrue(binary.toFile().setExecutable(true) || Files.isExecutable(binary));
+        // 用目录阻止常驻进程打开日志，确保合并只能走一次性进程。
+        Files.createDirectory(work.resolve("rps-pack-serve.log"));
+        var merger = new RustPackMerger(binary, work, 10_000, "override", true, "off", "");
+        var input = zip(dir.resolve("source.zip"), Map.of("assets/x.txt", "x"));
+        var sources = List.of(new ZipSource("a", true, input, "", 0, List.of()));
+        try {
+            Path out = dir.resolve("out.zip");
+            var result = merger.merge(sources, 46, "test", out);
+            assertEquals("x", readEntry(out, "assets/x.txt"));
+            assertEquals(Hashing.sha1Hex(out), result.sha1());
+        } finally {
+            RustPackServe.close(binary);
+        }
     }
 
     @Test
