@@ -3,6 +3,7 @@ package moe.nekomc.resourcepack.pack
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
 import java.util.function.BiFunction
 import java.util.function.Consumer
 import moe.nekomc.resourcepack.api.PackStatus
@@ -15,6 +16,7 @@ import moe.nekomc.resourcepack.delivery.ChannelDelivery
 import moe.nekomc.resourcepack.delivery.PackHttpServer
 import moe.nekomc.resourcepack.delivery.PackReceipts
 import moe.nekomc.resourcepack.delivery.WatermarkService
+import moe.nekomc.resourcepack.platform.Scheduler
 import moe.nekomc.resourcepack.watch.SourceWatcher
 
 /** 同名通道重载保留外部句柄和动态来源。只有相同 UUID 可以续用在途回执。 */
@@ -82,6 +84,18 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
     private class Active(val channels: Map<String, ChannelRuntime>, val managed: Set<UUID>)
     @Volatile private var active = Active(emptyMap(), emptySet())
     private var http: PackHttpServer? = null
+    inner class Join internal constructor(
+        internal val player: UUID, internal val readyAt: Long, internal val stale: Set<UUID>,
+        internal val pop: Consumer<UUID>, internal val schedule: Consumer<Join>
+    ) : Runnable {
+        internal var scheduled = false
+        override fun run() = dispatch(this)
+        fun cancel() = synchronized(this@ChannelManager) {
+            if (joins[player] === this) quit(player)
+        }
+    }
+    private val joins = linkedMapOf<UUID, Join>()
+    private var ticker: Scheduler.Cancellable? = null
 
     internal fun services(): Map<String, RegisteredSources> = active.channels.mapValues { it.value.binding.service }
     fun service(): RegisteredSources = primary().binding.service
@@ -94,6 +108,7 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
 
     @Synchronized
     fun quit(player: UUID) {
+        joins.remove(player)
         receiptsByUuid.values.forEach { it.quit(player) }
         active.channels.values.forEach { it.publisher.playerLeft(player) }
     }
@@ -113,13 +128,76 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
     }
 
     @Synchronized
-    fun join(player: UUID, pop: Consumer<UUID>) {
+    fun join(player: UUID, pop: Consumer<UUID>, schedule: Consumer<Join>) {
+        val view = active
+        if (player in joins) return
+        val batch = view.channels.values.any { it.publisher.snapshot().ready() }
+        if (batch && ticker == null) ticker = platform.scheduler().runAsyncTimer(50, 50, ::tickJoins)
+        val stale = view.managed.toMutableSet()
+        for (runtime in view.channels.values) {
+            if (runtime.publisher.join(player, batch)) stale.remove(runtime.channel.uuid())
+        }
+        if (!batch) return stale.forEach(pop::accept)
+        val delay = ThreadLocalRandom.current().nextLong(primary().config().deliveryFanoutJitterMs() + 1L)
+        joins[player] = Join(player, System.currentTimeMillis() + delay, stale, pop, schedule)
+    }
+
+    @Synchronized
+    private fun tickJoins() {
+        val now = System.currentTimeMillis()
+        // 已交给玩家线程的批次也占用窗口，不能在慢 tick 时重复派发。
+        val slots = minOf(200, (primaryOrNull()?.config()?.deliveryFanoutMaxConcurrent() ?: return) -
+            joins.values.count { it.scheduled })
+        for (runtime in active.channels.values) {
+            runtime.publisher.fanoutOrNull()?.maintainJoins(now)
+        }
+        if (slots <= 0) return
+        for (batch in joins.values.asSequence().filter { !it.scheduled && it.readyAt <= now }.take(slots).toList()) {
+            if (!reserve(batch)) break
+            try {
+                batch.schedule.accept(batch)
+            } catch (error: RuntimeException) {
+                batch.cancel()
+                platform.logger().warning("进服推送排程失败：" + error.message)
+            }
+        }
+    }
+
+    private fun reserve(batch: Join): Boolean {
+        for (runtime in active.channels.values) {
+            val publisher = runtime.publisher
+            if (publisher.snapshot().ready() && publisher.fanout()?.reserveJoin(batch.player) == false) {
+                for (channel in active.channels.values) channel.publisher.fanoutOrNull()?.releaseJoin(batch.player)
+                batch.scheduled = false
+                return false
+            }
+        }
+        batch.scheduled = true
+        return true
+    }
+
+    @Synchronized
+    private fun dispatch(batch: Join) {
+        val player = batch.player
+        // 重载或换版可能已替换窗口，必须在撤包前重新确认整批都可发送。
+        if (joins[player] !== batch || !reserve(batch)) return
+        joins.remove(player)
         val view = active
         val stale = view.managed.toMutableSet()
         for (runtime in view.channels.values) {
-            if (runtime.publisher.join(player)) stale.remove(runtime.channel.uuid())
+            val uuid = runtime.channel.uuid()
+            if (uuid !in batch.stale && runtime.publisher.snapshot().ready()) stale.remove(uuid)
         }
-        stale.forEach(pop::accept)
+        for (uuid in stale) try {
+            batch.pop.accept(uuid)
+        } catch (error: RuntimeException) {
+            platform.logger().warning("撤包失败：" + error.message)
+        }
+        for (runtime in view.channels.values) try {
+            runtime.publisher.dispatchJoin(player, runtime.delivery())
+        } catch (error: RuntimeException) {
+            platform.logger().warning("通道 ${runtime.channel.id()} 进服推送失败：" + error.message)
+        }
     }
 
     @Synchronized
@@ -192,6 +270,9 @@ class ChannelManager(private val platform: PackHost) : AutoCloseable {
 
     @Synchronized
     override fun close() {
+        ticker?.cancel()
+        ticker = null
+        joins.clear()
         all().forEach { it.close() }
         active = Active(emptyMap(), emptySet())
         receiptsByUuid.clear()

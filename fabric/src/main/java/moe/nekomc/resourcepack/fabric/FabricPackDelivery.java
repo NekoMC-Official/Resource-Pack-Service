@@ -221,7 +221,8 @@ public final class FabricPackDelivery implements ChannelDelivery {
     private PackReceipts.Route route(ServerPlayer player, PackTarget target) {
         var connection = player.connection;
         return new PackReceipts.Route(
-                () -> !closed && (target == null || publication.current() == target),
+                () -> !closed && platform.player(player.getUUID()) == player && player.connection == connection
+                        && (target == null || publication.current() == target),
                 () -> connection.send(new ClientboundResourcePackPopPacket(Optional.of(channel.uuid()))),
                 task -> platform.runOnServerLater(task, PackReceipts.TIMEOUT_TICKS),
                 required ? () -> {
@@ -236,29 +237,30 @@ public final class FabricPackDelivery implements ChannelDelivery {
         PackTarget current = publication.current();
         if (current.sha1().isBlank() || (!current.sha1().equals(targetSha1)
                 && (watermark == null || watermark.find(targetSha1) == null))) return 0;
+        var resolved = new PackTarget(target, targetSha1);
+        platform.runOnServer(() -> pushNow(playerId, current, resolved));
+        return 1;
+    }
+
+    @Override
+    public int pushNow(UUID playerId, PackTarget current, PackTarget target) {
+        if (closed || current != publication.current()) return 0;
+        ServerPlayer online = platform.player(playerId);
+        if (online == null) {
+            runtime.getPublisher().playerLeft(playerId);
+            return 0;
+        }
+        String targetSha1 = target.sha1();
         Optional<net.minecraft.network.chat.Component> hint =
             prompt.isBlank() ? Optional.empty() : Optional.of(MiniMessages.parse(prompt));
-        boolean needed = announceRequired;
-        platform.runOnServer(() -> {
-            if (closed || current != publication.current()) return;
-            ServerPlayer online = platform.player(playerId);
-            if (online == null) {
-                var publisher = runtime.getPublisher();
-                var controller = publisher == null ? null : publisher.fanoutOrNull();
-                if (controller != null) {
-                    controller.playerLeft(playerId);
-                }
-                return;
-            }
-            receipts.send(playerId, online.connection, current, targetSha1, route(online, current), () -> {
-                WatermarkService service = watermark;
-                String name = online.getGameProfile().name();
-                if (service != null) service.record(playerId, name, targetSha1);
-                platform.logger().info(LOG_PREFIX + "向玩家 " + name + " 推送资源包（必装提示=" + needed + "）：" + target);
-                online.connection.send(new ClientboundResourcePackPushPacket(channel.uuid(), target, targetSha1, needed, hint));
-                statuses.record(playerId, name, PackStatus.PENDING, targetSha1);
-                platform.statusChanged(playerId, name, PackStatus.PENDING, targetSha1);
-            });
+        receipts.send(playerId, online.connection, current, targetSha1, route(online, current), () -> {
+            WatermarkService service = watermark;
+            String name = online.getGameProfile().name();
+            if (service != null) service.record(playerId, name, targetSha1);
+            platform.logger().info(LOG_PREFIX + "向玩家 " + name + " 推送资源包（必装提示=" + announceRequired + "）：" + target.url());
+            online.connection.send(new ClientboundResourcePackPushPacket(channel.uuid(), target.url(), targetSha1, announceRequired, hint));
+            statuses.record(playerId, name, PackStatus.PENDING, targetSha1);
+            platform.statusChanged(playerId, name, PackStatus.PENDING, targetSha1);
         });
         return 1;
     }

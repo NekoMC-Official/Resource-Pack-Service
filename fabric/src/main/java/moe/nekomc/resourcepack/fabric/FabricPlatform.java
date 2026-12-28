@@ -434,7 +434,10 @@ public final class FabricPlatform implements PackHost, CommandHost {
         if (config == null) return;
         UUID id = player.getUUID();
         runOnServerLater(() -> {
-            if (player(id) == player) channels.join(id, uuid -> pop(player, uuid));
+            if (player(id) == player) channels.join(id, uuid -> pop(player, uuid), batch -> runOnServer(() -> {
+                if (player(id) == player) batch.run();
+                else batch.cancel();
+            }));
         }, config.deliveryJoinDelayTicks());
     }
 

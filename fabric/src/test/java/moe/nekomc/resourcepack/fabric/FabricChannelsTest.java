@@ -1,7 +1,9 @@
 package moe.nekomc.resourcepack.fabric;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
+import com.mojang.authlib.GameProfile;
 import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -33,6 +35,13 @@ import moe.nekomc.resourcepack.delivery.PackReceipts;
 import moe.nekomc.resourcepack.delivery.PackTarget;
 import moe.nekomc.resourcepack.merge.RustPackServe;
 import moe.nekomc.resourcepack.pack.ChannelRuntime;
+import net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket;
+import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
+import net.minecraft.network.protocol.common.ServerboundResourcePackPacket.Action;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.server.players.PlayerList;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -210,19 +219,82 @@ class FabricChannelsTest {
         assertTrue(empty.get(10, TimeUnit.SECONDS).empty());
         var removed = new ArrayList<UUID>();
         var player = UUID.randomUUID();
-        platform.channels().join(player, removed::add);
+        var callbacks = new CopyOnWriteArrayList<Runnable>();
+        platform.channels().join(player, removed::add, callbacks::add);
         var remote = UUID.nameUUIDFromBytes("rps:channel:remote".getBytes(StandardCharsets.UTF_8));
         var absent = UUID.nameUUIDFromBytes("rps:channel:absent".getBytes(StandardCharsets.UTF_8));
-        assertEquals(Set.of(service.channel("b").packUuid(), remote, absent), Set.copyOf(removed));
+        assertTrue(removed.isEmpty());
         assertEquals(1, runtime("a").getPublisher().fanout().stats().getQueued());
         assertNull(runtime("b").getPublisher().fanoutOrNull());
+        awaitBatch(callbacks).run();
+        assertEquals(Set.of(service.channel("b").packUuid(), remote, absent), Set.copyOf(removed));
         platform.onQuit(player);
         change(service.channel("b"), true);
         removed.clear();
-        platform.channels().join(player, removed::add);
-        assertEquals(Set.of(remote, absent), Set.copyOf(removed));
+        platform.channels().join(player, removed::add, callbacks::add);
         assertEquals(1, runtime("b").getPublisher().fanout().stats().getQueued());
         assertNotSame(runtime("a").getPublisher().fanout(), runtime("b").getPublisher().fanout());
+        awaitBatch(callbacks).run();
+        assertEquals(Set.of(remote, absent), Set.copyOf(removed));
+    }
+
+    private Runnable awaitBatch(List<Runnable> callbacks) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (callbacks.isEmpty() && System.nanoTime() < deadline) {
+            platform.tick();
+            Thread.sleep(5);
+        }
+        assertEquals(1, callbacks.size());
+        return callbacks.removeFirst();
+    }
+
+    @Test
+    void threeWatermarkedChannelsShareOneServerCallbackAndKeepIndependentReceipts() throws Exception {
+        var service = load("""
+                channels: {a: {required: true}, b: {required: false}}
+                reconcile: {managed-channels: [default, a, b, absent]}
+                """, "comment");
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        var server = mock(MinecraftServer.class);
+        var players = mock(PlayerList.class);
+        var player = mock(ServerPlayer.class);
+        var id = UUID.randomUUID();
+        player.connection = mock(ServerGamePacketListenerImpl.class);
+        when(player.getUUID()).thenReturn(id);
+        when(player.getGameProfile()).thenReturn(new GameProfile(id, "test"));
+        when(server.getPlayerList()).thenReturn(players);
+        when(players.getPlayer(id)).thenReturn(player);
+        var callbacks = new CopyOnWriteArrayList<Runnable>();
+        doAnswer(call -> callbacks.add(call.getArgument(0))).when(server).executeIfPossible(any());
+        platform.attach(server);
+        for (var channel : service.channelIds()) change(service.channel(channel), true);
+        callbacks.clear();
+        platform.onJoin(player);
+        var batch = awaitBatch(callbacks);
+        verifyNoInteractions(player.connection);
+        batch.run();
+        var order = inOrder(player.connection);
+        order.verify(player.connection).send(any(ClientboundResourcePackPopPacket.class));
+        for (var runtime : platform.channels().all()) {
+            var delivery = runtime.delivery();
+            var variant = delivery.resolve(id, delivery.current().sha1());
+            assertNotEquals(delivery.current().sha1(), variant.sha1());
+            order.verify(player.connection).send(argThat(packet -> packet instanceof ClientboundResourcePackPushPacket push
+                    && push.id().equals(runtime.getChannel().uuid()) && push.url().equals(variant.url())
+                    && push.hash().equals(variant.sha1()) && push.required() == runtime.config().announceRequired()));
+            assertEquals(PackStatus.PENDING, delivery.status(id));
+            assertEquals(1, delivery.watermark().issuedCount());
+            download(variant.url(), variant.sha1(), 200);
+        }
+        assertTrue(callbacks.isEmpty());
+        platform.onResponse(player, service.channel("b").packUuid(), Action.SUCCESSFULLY_LOADED);
+        platform.onResponse(player, service.channel("a").packUuid(), Action.DECLINED);
+        assertEquals(PackStatus.PENDING, runtime("default").delivery().status(id));
+        assertEquals(PackStatus.LOADED, runtime("b").delivery().status(id));
+        assertEquals(PackStatus.DECLINED, runtime("a").delivery().status(id));
+        platform.tick();
+        verify(player.connection).disconnect(any(net.minecraft.network.chat.Component.class));
     }
 
     @Test
@@ -230,7 +302,7 @@ class FabricChannelsTest {
         UUID remote = UUID.randomUUID();
         load("reconcile: {managed-channels: {remote: '" + remote + "'}}");
         var removed = new ArrayList<UUID>();
-        platform.channels().join(UUID.randomUUID(), removed::add);
+        platform.channels().join(UUID.randomUUID(), removed::add, Runnable::run);
         assertEquals(List.of(remote), removed);
     }
 
@@ -263,9 +335,9 @@ class FabricChannelsTest {
         var service = load("channels: {a: {push-mode: none}}\nreconcile: {managed-channels: [a]}");
         UUID left = UUID.randomUUID();
         var removed = new ArrayList<UUID>();
-        platform.channels().join(left, removed::add);
+        platform.channels().join(left, removed::add, Runnable::run);
         platform.onQuit(left);
-        platform.channels().join(UUID.randomUUID(), removed::add);
+        platform.channels().join(UUID.randomUUID(), removed::add, Runnable::run);
         var uuid = service.channel("a").packUuid();
         assertEquals(List.of(uuid, uuid), removed);
         change(service.channel("a"), true);
@@ -276,7 +348,7 @@ class FabricChannelsTest {
     void managedJoinWithdrawsBeforeFailureAndWaitsForRecovery() throws Exception {
         var channel = load("channels: {a: {push-mode: none}}\nreconcile: {managed-channels: [a]}").channel("a");
         var removed = new ArrayList<UUID>();
-        platform.channels().join(UUID.randomUUID(), removed::add);
+        platform.channels().join(UUID.randomUUID(), removed::add, Runnable::run);
         assertEquals(List.of(channel.packUuid()), removed);
         var bad = ZipSource.of("same", LAYER.resolveSibling("layer-bad-mcmeta.zip"), 1);
         var future = channel.batchAndRebuildAsync(List.of(bad), Set.of(), false);
@@ -284,7 +356,7 @@ class FabricChannelsTest {
         var failed = future.get(10, TimeUnit.SECONDS);
         assertFalse(failed.ok());
         assertTrue(failed.error().contains("pack.mcmeta"), failed.error());
-        platform.channels().join(UUID.randomUUID(), removed::add);
+        platform.channels().join(UUID.randomUUID(), removed::add, Runnable::run);
         assertEquals(List.of(channel.packUuid(), channel.packUuid()), removed);
         change(channel, true);
         assertEquals(2, runtime("a").getPublisher().fanout().stats().getQueued());
@@ -311,8 +383,8 @@ class FabricChannelsTest {
         var online = UUID.randomUUID();
         var left = UUID.randomUUID();
         var removed = new ArrayList<UUID>();
-        platform.channels().join(online, removed::add);
-        platform.channels().join(left, removed::add);
+        platform.channels().join(online, removed::add, Runnable::run);
+        platform.channels().join(left, removed::add, Runnable::run);
         assertEquals(List.of(channel.packUuid(), channel.packUuid()), removed);
         platform.channels().quit(left);
 
@@ -338,8 +410,8 @@ class FabricChannelsTest {
                 .channel("a");
         var online = UUID.randomUUID();
         var left = UUID.randomUUID();
-        platform.channels().join(online, id -> assertEquals(channel.packUuid(), id));
-        platform.channels().join(left, id -> assertEquals(channel.packUuid(), id));
+        platform.channels().join(online, id -> assertEquals(channel.packUuid(), id), Runnable::run);
+        platform.channels().join(left, id -> assertEquals(channel.packUuid(), id), Runnable::run);
         change(channel, true);
         var original = runtime("a").getPublisher();
         assertEquals(2, original.fanoutOrNull().stats().getQueued());
@@ -385,7 +457,7 @@ class FabricChannelsTest {
     void managedJoinWithdrawsBeforeFirstEmptyBuild() throws Exception {
         var channel = load("channels: {a: {}}\nreconcile: {managed-channels: [a]}").channel("a");
         var removed = new ArrayList<UUID>();
-        platform.channels().join(UUID.randomUUID(), removed::add);
+        platform.channels().join(UUID.randomUUID(), removed::add, Runnable::run);
         assertEquals(List.of(channel.packUuid()), removed);
         var future = channel.rebuildAsync(false);
         platform.tick();

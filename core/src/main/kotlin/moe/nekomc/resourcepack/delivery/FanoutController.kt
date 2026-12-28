@@ -69,6 +69,8 @@ class FanoutController @JvmOverloads constructor(
     private val broadcastQueue = PriorityQueue<Task>(compareBy({ it.readyAt }, { it.seq }))
     private val inflight = HashMap<UUID, Inflight>()
     private val pending = HashMap<UUID, Task>()
+    internal var batched: Set<UUID> = emptySet()
+    private val reserved = HashSet<UUID>()
 
     private var ticker: Scheduler.Cancellable? = null
     private var closed = false
@@ -111,8 +113,11 @@ class FanoutController @JvmOverloads constructor(
             if (closed) {
                 return
             }
-            ensureTicker()
             for (player in players) {
+                if (player in batched) {
+                    dropped++
+                    continue
+                }
                 val resolved = delivery.resolve(player, target)
                 val resolvedSha1 = resolved.sha1()
                 if (resolvedSha1.isBlank()) continue
@@ -133,6 +138,7 @@ class FanoutController @JvmOverloads constructor(
                 if (previous != null) {
                     dropped++
                 }
+                ensureTicker()
                 val readyAt = if (join) now + ThreadLocalRandom.current().nextLong(jitterMs + 1L) else now
                 val task = Task(player, resolvedSha1, resolved.url(), 0, readyAt, seq++, force, join)
                 pending[player] = task
@@ -183,6 +189,7 @@ class FanoutController @JvmOverloads constructor(
                         return
                     }
                     if (current.attempts < retryLimit && !closed) {
+                        ensureTicker()
                         val retry = Task(player, retrySha1, current.url, current.attempts + 1, now + retryDelayMs, seq++, current.force, current.join)
                         pending[player] = retry
                         retried++
@@ -210,13 +217,45 @@ class FanoutController @JvmOverloads constructor(
                 dropped++
             }
             pending.remove(player)
+            reserved.remove(player)
             // 队列里的残留项由 tick 按 pending[player].seq 判陈旧，不必在这里逐个扫。
         }
     }
 
     /** 当前队列与窗口。 */
     fun stats(): Stats = synchronized(lock) {
-        Stats(pending.size, inflight.size, pushed, completed, failed, declined, dropped, retried, window)
+        Stats(pending.size + batched.size, inflight.size, pushed, completed, failed, declined, dropped, retried, window)
+    }
+
+    /** 首次进服共用管理器的节拍；广播和失败重试仍由本通道调度。 */
+    internal fun maintainJoins(now: Long) = synchronized(lock) {
+        if (ticker == null) {
+            expireInflight(now)
+            rampWindow(now)
+        }
+    }
+
+    /** 已排到玩家线程的进服批次占一个槽，防止同时到期的广播抢走。 */
+    internal fun reserveJoin(player: UUID): Boolean = synchronized(lock) {
+        if (closed || player !in batched || player in reserved) return true
+        if (ticking || inflight.size + reserved.size >= window) return false
+        reserved.add(player)
+    }
+
+    internal fun releaseJoin(player: UUID) {
+        synchronized(lock) { reserved.remove(player) }
+    }
+
+    internal fun pushJoin(player: UUID, channel: ChannelDelivery) {
+        val current = channel.current()
+        val target = channel.resolve(player, current.sha1())
+        synchronized(lock) {
+            if (closed || target.sha1().isBlank() || player in inflight || channel.loadedSha1(player) == target.sha1()) return
+            pending.remove(player)
+            inflight[player] = Inflight(target.sha1(), target.url(), clock(), 0, false, true)
+            windowPushes++
+        }
+        push(player) { channel.pushNow(player, current, target) }
     }
 
     override fun close() {
@@ -236,6 +275,7 @@ class FanoutController @JvmOverloads constructor(
             broadcastQueue.clear()
             inflight.clear()
             pending.clear()
+            reserved.clear()
             return joins
         }
     }
@@ -261,7 +301,7 @@ class FanoutController @JvmOverloads constructor(
         try {
             synchronized(lock) {
                 expireInflight(now)
-                while (due.size < TICK_LIMIT && inflight.size + due.size < window) {
+                while (due.size < TICK_LIMIT && inflight.size + reserved.size + due.size < window) {
                     val head = takeReady(now) ?: break
                     val latest = pending[head.player]
                     if (latest == null || latest.seq != head.seq) {
@@ -292,28 +332,27 @@ class FanoutController @JvmOverloads constructor(
                     if (!pending.remove(task.player, task)) return@dispatch
                     inflight[task.player] = Inflight(task.sha1, task.url, now, task.attempts, task.force, task.join)
                 }
-                val accepted = try {
-                    delivery.push(task.player, PackTarget(task.url, task.sha1), task.force)
-                } catch (error: Throwable) {
-                    logger.warning("推送失败：" + (error.message ?: error.javaClass.simpleName))
-                    0
-                }
-                if (accepted <= 0) {
-                    synchronized(lock) {
-                        inflight.remove(task.player)
-                        dropped++
-                        windowFailures++
-                    }
-                } else {
-                    synchronized(lock) {
-                        // 只有真正交到平台手上的才算推送成功。
-                        pushed++
-                    }
-                }
+                push(task.player) { delivery.push(task.player, PackTarget(task.url, task.sha1), task.force) }
             }
         } finally {
             synchronized(lock) {
                 ticking = false
+            }
+        }
+    }
+
+    private inline fun push(player: UUID, send: () -> Int) {
+        val accepted = try {
+            send()
+        } catch (error: Throwable) {
+            logger.warning("推送失败：" + (error.message ?: error.javaClass.simpleName))
+            0
+        }
+        synchronized(lock) {
+            if (accepted > 0) pushed++ else {
+                inflight.remove(player)
+                dropped++
+                windowFailures++
             }
         }
     }
