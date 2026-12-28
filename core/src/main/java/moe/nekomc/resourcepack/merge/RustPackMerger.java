@@ -51,8 +51,8 @@ public final class RustPackMerger implements Merger {
     public RustPackMerger(Path binary, Path workDir, int timeoutMs, String policy, boolean jsonMerge,
                           String protectMode, String protectSalt, MergeGuards guards) {
         this.guards = guards;
-        this.binary = binary;
-        this.workDir = workDir;
+        this.binary = binary.toAbsolutePath().normalize();
+        this.workDir = workDir.toAbsolutePath().normalize();
         this.timeoutMs = timeoutMs;
         this.policy = policy;
         this.jsonMerge = jsonMerge;
@@ -84,9 +84,7 @@ public final class RustPackMerger implements Merger {
             return merged;
         }
         Path errFile = output.resolveSibling(output.getFileName() + ".stderr");
-        ProcessBuilder builder = new ProcessBuilder(
-                binary.toString(), "merge", "--request", "-", "--output", output.toString());
-        builder.directory(workDir.toFile());
+        ProcessBuilder builder = oneShot(output);
         builder.redirectError(ProcessBuilder.Redirect.to(errFile.toFile()));
         Process process;
         try {
@@ -149,6 +147,11 @@ public final class RustPackMerger implements Merger {
             // 超时/中断/退出码失败都不该在 output 目录里留下 .stderr 垃圾
             deleteQuietly(errFile);
         }
+    }
+
+    ProcessBuilder oneShot(Path output) {
+        return new ProcessBuilder(binary.toString(), "merge", "--request", "-", "--output", output.toString())
+                .directory(workDir.toFile());
     }
 
     /** 开启结构混淆后，用客户端同款读取器自检一次：打不开就不要把坏包发出去。 */

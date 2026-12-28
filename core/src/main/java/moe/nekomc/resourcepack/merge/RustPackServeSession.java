@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit;
  * 常驻 rps-pack 的一个会话：stdin/stdout 上收发 u32 小端长度前缀的 JSON 帧。
  *
  * <p>一次启动可连续服务多次合并，省掉每次约 13–16 ms 的进程创建开销。协议错误、读线程断开或响应超时都会
- * 把会话标记为不可用，由调用方回退到一次性进程。
+ * 使会话不可用。空闲退出也会关闭管道，复用前由会话池检查。
  */
 final class RustPackServeSession implements AutoCloseable {
 
@@ -28,27 +28,34 @@ final class RustPackServeSession implements AutoCloseable {
     private final Process process;
     private final BufferedOutputStream requests;
     private final BlockingQueue<JsonObject> responses = new ArrayBlockingQueue<>(4);
-    private final Thread reader;
     private volatile boolean broken;
 
     static RustPackServeSession start(Path binary, Path workDir) throws IOException {
         ProcessBuilder builder = new ProcessBuilder(binary.toString(), "serve", "--idle-seconds", "300");
         builder.directory(workDir.toFile());
         builder.redirectError(ProcessBuilder.Redirect.appendTo(workDir.resolve("rps-pack-serve.log").toFile()));
-        RustPackServeSession session = new RustPackServeSession(builder.start());
-        session.reader.start();
+        return start(builder.start());
+    }
+
+    static RustPackServeSession start(Process process) {
+        RustPackServeSession session = new RustPackServeSession(process);
+        Thread reader = new Thread(session::pump, "rps-pack-serve-stdout");
+        reader.setDaemon(true);
+        reader.start();
         return session;
     }
 
     private RustPackServeSession(Process process) {
         this.process = process;
         this.requests = new BufferedOutputStream(process.getOutputStream(), 64 * 1024);
-        this.reader = new Thread(this::pump, "rps-pack-serve-stdout");
-        this.reader.setDaemon(true);
+    }
+
+    boolean isAlive() {
+        return !broken && process.isAlive();
     }
 
     synchronized JsonObject call(JsonObject frame, int timeoutMs) throws IOException {
-        if (broken) {
+        if (!isAlive()) {
             throw new IOException("合并器会话已断开");
         }
         byte[] payload = frame.toString().getBytes(StandardCharsets.UTF_8);

@@ -96,7 +96,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
     public synchronized void reload() {
         var yaml = new org.bukkit.configuration.file.YamlConfiguration();
         try {
-            yaml.load(new File(getDataFolder(), "config.yml"));
+            yaml.load(dataFolder().resolve("config.yml").toFile());
         } catch (IOException | org.bukkit.configuration.InvalidConfigurationException error) {
             throw new IllegalArgumentException("config.yml 读取失败：" + error.getMessage(), error);
         }
@@ -269,7 +269,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     public Path communityDirectory() {
         RpsConfig snapshot = config();
-        return snapshot == null ? getDataFolder().toPath().resolve("community") : snapshot.communityDir();
+        return snapshot == null ? dataFolder().resolve("community") : snapshot.communityDir();
     }
 
     /** 组装选择上下文：已安装判断、插件版本、Minecraft 版本与 pack_format。 */
@@ -403,7 +403,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     @Override
     public Path dataFolder() {
-        return getDataFolder().toPath();
+        return getDataFolder().toPath().toAbsolutePath().normalize();
     }
 
     @Override
@@ -413,8 +413,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
 
     @Override
     public List<Path> conflictScanRoots() {
-        Path folder = getDataFolder().toPath().toAbsolutePath();
-        Path plugins = folder.getParent();
+        Path plugins = dataFolder().getParent();
         return plugins == null ? List.of() : List.of(plugins);
     }
 
@@ -468,7 +467,7 @@ public final class ResourcePackServicePlugin extends JavaPlugin implements PackH
      * 这里在首次启用时把旧目录内容搬过去，避免升级后配置与社区包凭空消失。
      */
     private void migrateLegacyDataFolder() {
-        File current = getDataFolder();
+        File current = dataFolder().toFile();
         File parent = current.getParentFile();
         if (parent == null) {
             return;
