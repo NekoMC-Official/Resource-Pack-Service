@@ -36,6 +36,7 @@ import moe.nekomc.resourcepack.platform.Scheduler;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import org.yaml.snakeyaml.Yaml;
 
 /**
@@ -167,10 +168,11 @@ public final class FabricPlatform implements PackHost, CommandHost {
                 (runtime, http) -> new FabricPackDelivery(this, runtime, http), uuid -> {
                     if (server == null) return;
                     for (var player : server.getPlayerList().getPlayers()) {
+                        UUID id = player.getUUID();
                         var connection = player.connection;
-                        channels.withdrawRetired(uuid, player.getUUID(), connection, new PackReceipts.Route(
-                                () -> player(player.getUUID()) == player && player.connection == connection,
-                                () -> pop(player, uuid), task -> runOnServerLater(task, PackReceipts.TIMEOUT_TICKS), null));
+                        channels.withdrawRetired(uuid, id, connection, new PackReceipts.Route(
+                                () -> player(id, connection) != null,
+                                () -> pop(connection, uuid), task -> runOnServerLater(task, PackReceipts.TIMEOUT_TICKS), null));
                     }
                 });
         try {
@@ -420,22 +422,30 @@ public final class FabricPlatform implements PackHost, CommandHost {
         return current == null ? null : current.getPlayerList().getPlayer(id);
     }
 
+    /** 重生会替换玩家对象，只有重新登录才会换连接。 */
+    ServerPlayer player(UUID id, ServerGamePacketListenerImpl connection) {
+        ServerPlayer current = player(id);
+        return current != null && current.connection == connection ? current : null;
+    }
+
     /** 状态变化：目前只写日志，页面与命令读 {@link FabricPackDelivery}。 */
     public void statusChanged(UUID playerId, String playerName, PackStatus status, String sha1) {
         logger.fine("[ResourcePackService] " + playerName + " 状态 " + status + " sha1=" + sha1);
     }
 
-    private static void pop(ServerPlayer player, UUID uuid) {
-        player.connection.send(new ClientboundResourcePackPopPacket(Optional.of(uuid)));
+    private static void pop(ServerGamePacketListenerImpl connection, UUID uuid) {
+        connection.send(new ClientboundResourcePackPopPacket(Optional.of(uuid)));
     }
 
     public void onJoin(ServerPlayer player) {
         RpsConfig config = config();
         if (config == null) return;
         UUID id = player.getUUID();
+        var connection = player.connection;
         runOnServerLater(() -> {
-            if (player(id) == player) channels.join(id, uuid -> pop(player, uuid), batch -> runOnServer(() -> {
-                if (player(id) == player) batch.run();
+            if (player(id, connection) == null) return;
+            channels.join(id, uuid -> pop(connection, uuid), batch -> runOnServer(() -> {
+                if (player(id, connection) != null) batch.run();
                 else batch.cancel();
             }));
         }, config.deliveryJoinDelayTicks());
@@ -454,7 +464,7 @@ public final class FabricPlatform implements PackHost, CommandHost {
                 return;
             }
         }
-        if (player != null && action != null && player(player.getUUID()) == player) {
+        if (player != null && action != null && player(player.getUUID(), player.connection) != null) {
             channels.receiveRetired(pushId, player.getUUID(), player.connection, FabricPackDelivery.mapStatus(action));
         }
     }

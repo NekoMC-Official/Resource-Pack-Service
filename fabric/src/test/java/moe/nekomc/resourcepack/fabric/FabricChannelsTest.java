@@ -248,30 +248,43 @@ class FabricChannelsTest {
         return callbacks.removeFirst();
     }
 
-    @Test
-    void threeWatermarkedChannelsShareOneServerCallbackAndKeepIndependentReceipts() throws Exception {
-        var service = load("""
-                channels: {a: {required: true}, b: {required: false}}
-                reconcile: {managed-channels: [default, a, b, absent]}
-                """, "comment");
+    private PlayerList attachPlayers(List<Runnable> callbacks) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
         var server = mock(MinecraftServer.class);
         var players = mock(PlayerList.class);
-        var player = mock(ServerPlayer.class);
-        var id = UUID.randomUUID();
-        player.connection = mock(ServerGamePacketListenerImpl.class);
-        when(player.getUUID()).thenReturn(id);
-        when(player.getGameProfile()).thenReturn(new GameProfile(id, "test"));
         when(server.getPlayerList()).thenReturn(players);
-        when(players.getPlayer(id)).thenReturn(player);
-        var callbacks = new CopyOnWriteArrayList<Runnable>();
         doAnswer(call -> callbacks.add(call.getArgument(0))).when(server).executeIfPossible(any());
         platform.attach(server);
-        for (var channel : service.channelIds()) change(service.channel(channel), true);
+        for (var channel : platform.service().channelIds()) change(platform.service().channel(channel), true);
         callbacks.clear();
+        return players;
+    }
+
+    private ServerPlayer online(PlayerList players, UUID id, ServerGamePacketListenerImpl connection) {
+        var player = mock(ServerPlayer.class);
+        player.connection = connection;
+        when(player.getUUID()).thenReturn(id);
+        when(player.getGameProfile()).thenReturn(new GameProfile(id, "test"));
+        when(players.getPlayer(id)).thenReturn(player);
+        when(players.getPlayers()).thenReturn(List.of(player));
+        return player;
+    }
+
+    @Test
+    void threeWatermarkedChannelsSurviveRespawnBeforeDelayAndBeforeBatch() throws Exception {
+        var service = load("""
+                channels: {a: {required: true}, b: {required: false}}
+                reconcile: {managed-channels: [default, a, b, absent]}
+                """, "comment");
+        var callbacks = new CopyOnWriteArrayList<Runnable>();
+        var players = attachPlayers(callbacks);
+        var id = UUID.randomUUID();
+        var player = online(players, id, mock(ServerGamePacketListenerImpl.class));
         platform.onJoin(player);
+        online(players, id, player.connection);
         var batch = awaitBatch(callbacks);
+        online(players, id, player.connection);
         verifyNoInteractions(player.connection);
         batch.run();
         var order = inOrder(player.connection);
@@ -293,8 +306,72 @@ class FabricChannelsTest {
         assertEquals(PackStatus.PENDING, runtime("default").delivery().status(id));
         assertEquals(PackStatus.LOADED, runtime("b").delivery().status(id));
         assertEquals(PackStatus.DECLINED, runtime("a").delivery().status(id));
+        online(players, id, player.connection);
         platform.tick();
         verify(player.connection).disconnect(any(net.minecraft.network.chat.Component.class));
+    }
+
+    @Test
+    void reconnectInvalidatesDelayedJoinBatchPushReceiptAndKick() throws Exception {
+        var service = load("channels: {default: {required: true}}");
+        var callbacks = new CopyOnWriteArrayList<Runnable>();
+        var players = attachPlayers(callbacks);
+        var id = UUID.randomUUID();
+        var first = online(players, id, mock(ServerGamePacketListenerImpl.class));
+        platform.onJoin(first);
+        var second = online(players, id, mock(ServerGamePacketListenerImpl.class));
+        platform.tick();
+        assertNull(platform.publisher().fanoutOrNull());
+        platform.onJoin(second);
+        var batch = awaitBatch(callbacks);
+        var delivery = runtime("default").delivery();
+        assertEquals(1, delivery.push(id, true));
+        var third = online(players, id, mock(ServerGamePacketListenerImpl.class));
+        batch.run();
+        callbacks.removeFirst().run();
+        assertEquals(0, platform.publisher().fanout().stats().getQueued());
+        verifyNoInteractions(first.connection, second.connection, third.connection);
+
+        assertEquals(1, delivery.pushNow(id, delivery.current(), delivery.current()));
+        platform.onResponse(second, service.packUuid(), Action.DECLINED);
+        assertEquals(PackStatus.PENDING, delivery.status(id));
+        platform.onResponse(third, service.packUuid(), Action.DECLINED);
+        assertEquals(PackStatus.DECLINED, delivery.status(id));
+        var fourth = online(players, id, mock(ServerGamePacketListenerImpl.class));
+        platform.tick();
+        verify(third.connection, never()).disconnect(any(net.minecraft.network.chat.Component.class));
+        verifyNoInteractions(fourth.connection);
+    }
+
+    @Test
+    void queuedReplacementSurvivesRespawnOnSameConnection() throws Exception {
+        var service = load("channels: {default: {required: true}}");
+        var players = attachPlayers(new CopyOnWriteArrayList<>());
+        var id = UUID.randomUUID();
+        var connection = mock(ServerGamePacketListenerImpl.class);
+        online(players, id, connection);
+        var delivery = runtime("default").delivery();
+        var target = delivery.current();
+        assertEquals(1, delivery.pushNow(id, target, target));
+        var update = service.batchAndRebuildAsync(List.of(
+                ZipSource.of("same", LAYER.resolveSibling("layer-overlay-base.zip"), 1)), Set.of(), false);
+        platform.tick();
+        var result = update.get(10, TimeUnit.SECONDS);
+        assertTrue(result.ok(), result.error());
+        var replacement = delivery.current();
+        assertNotEquals(target.sha1(), replacement.sha1());
+        assertEquals(1, delivery.pushNow(id, replacement, replacement));
+        verify(connection).send(any(ClientboundResourcePackPushPacket.class));
+        var respawned = online(players, id, connection);
+        platform.onResponse(respawned, service.packUuid(), Action.SUCCESSFULLY_LOADED);
+        var order = inOrder(connection);
+        order.verify(connection).send(any(ClientboundResourcePackPopPacket.class));
+        order.verify(connection).send(argThat(packet -> packet instanceof ClientboundResourcePackPushPacket push
+                && push.hash().equals(replacement.sha1()) && push.url().equals(replacement.url())));
+        platform.onResponse(respawned, service.packUuid(), Action.SUCCESSFULLY_LOADED);
+        assertEquals(replacement.sha1(), delivery.loadedSha1(id));
+        for (int tick = 0; tick < PackReceipts.TIMEOUT_TICKS; tick++) platform.tick();
+        verify(connection, never()).disconnect(any(net.minecraft.network.chat.Component.class));
     }
 
     @Test
