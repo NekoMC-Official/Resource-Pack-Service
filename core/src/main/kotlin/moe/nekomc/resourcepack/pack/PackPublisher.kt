@@ -328,11 +328,16 @@ class PackPublisher(private val plugin: PackHost) {
         val output = config.outputDir()
         Files.createDirectories(output)
         if (!cleaned) {
-            PublicationStaging.clean(output)
+            val dataFolder = plugin.dataFolder()
+            PublicationStaging.clean(dataFolder, output)
             if (plugin is ChannelRuntime && channel.id() != "default") {
-                PublicationStaging.clean(plugin.folder)
-                PublicationStaging.clean(reportDir(output))
-            } else PublicationStaging.clean(plugin.dataFolder())
+                PublicationStaging.clean(dataFolder, plugin.folder)
+                PublicationStaging.clean(dataFolder, reportDir(output))
+            } else if (!Files.isSameFile(dataFolder, output)) {
+                // 数据目录兼作共享输出时，根目录中的同名文件可能是已登记的来源。
+                PublicationStaging.clean(dataFolder, dataFolder)
+                PublicationStaging.cleanIconSnapshots(dataFolder)
+            }
             cleaned = true
         }
         val sources = (plugin.registry().ordered() + community.get()).filter { it.enabled() }

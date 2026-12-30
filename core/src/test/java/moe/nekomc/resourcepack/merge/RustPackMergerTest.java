@@ -144,7 +144,7 @@ class RustPackMergerTest {
             try (var archive = new ZipFile(out.toFile())) {
                 assertArrayEquals(bytes, archive.getInputStream(archive.getEntry("pack.png")).readAllBytes());
             }
-            PublicationStaging.INSTANCE.clean(link);
+            PublicationStaging.INSTANCE.cleanIconSnapshots(link);
             assertFalse(Files.exists(staged));
         } finally {
             RustPackServe.close(binary);
