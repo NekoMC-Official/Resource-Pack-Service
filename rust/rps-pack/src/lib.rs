@@ -4,6 +4,7 @@
 
 pub mod engine;
 pub mod error;
+pub mod icon;
 pub mod jsonmerge;
 pub mod mcmeta;
 pub mod model;

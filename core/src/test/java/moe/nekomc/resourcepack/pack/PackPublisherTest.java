@@ -2,6 +2,8 @@ package moe.nekomc.resourcepack.pack;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.net.URI;
@@ -25,7 +27,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 import java.util.stream.IntStream;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
+import javax.imageio.ImageIO;
 import moe.nekomc.resourcepack.api.BuildResult;
 import moe.nekomc.resourcepack.api.PackSource;
 import moe.nekomc.resourcepack.api.PackStatus;
@@ -36,6 +40,7 @@ import moe.nekomc.resourcepack.command.RpsCommand;
 import moe.nekomc.resourcepack.config.RpsConfig;
 import moe.nekomc.resourcepack.core.EngineConfig;
 import moe.nekomc.resourcepack.core.Hashing;
+import moe.nekomc.resourcepack.core.PublicationStaging;
 import moe.nekomc.resourcepack.core.SourceRegistry;
 import moe.nekomc.resourcepack.core.StateStore;
 import moe.nekomc.resourcepack.core.ZipSource;
@@ -73,6 +78,7 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     private String preparedUrl;
     private final List<Runnable> timers = new ArrayList<>();
     private final UUID online = UUID.randomUUID();
+    private final Logger log = Logger.getAnonymousLogger();
 
     @BeforeEach
     void start() throws IOException {
@@ -80,7 +86,11 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         state = new StateStore(dir.resolve("state.json"));
         Path output = Files.createDirectories(config.outputDir());
         Files.writeString(output.resolve("merged.zip"), "stale");
-        http = new PackHttpServer(output.resolve("merged.zip"), "localhost", 0,
+        startHttp();
+    }
+
+    private void startHttp() throws IOException {
+        http = new PackHttpServer(config.outputDir().resolve("merged.zip"), "localhost", 0,
                 config.deliveryHttpPath(), 8, 0, config.serveBeforeReady());
         http.start();
     }
@@ -103,6 +113,131 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         RustPackServe.close(engineConfig().rustBinary());
         http.close();
         client.close();
+    }
+
+    @Test
+    void iconSnapshotAndDescriptionInvalidateTheCache() throws Exception {
+        sources.put(ZipSource.of("a", zip("input"), 1));
+        var baseline = publisher.rebuildAsync(false).get();
+        assertTrue(baseline.ok(), baseline.error());
+        var icon = dir.resolve("icon.png");
+        byte[] first = png(1, 1, 1), second = png(1, 1, 2);
+        assertEquals(first.length, second.length);
+        Files.write(icon, first);
+        var stamp = Files.getLastModifiedTime(icon);
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "icon.png")), dir, null);
+        var built = checkIcon(first);
+        assertEquals(built, checkIcon(first));
+        Files.write(icon, second);
+        Files.setLastModifiedTime(icon, stamp);
+        var replaced = checkIcon(second);
+        assertNotEquals(built.sha1(), replaced.sha1());
+        var copy = Files.copy(icon, dir.resolve("copy.png"));
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", copy.toString())), dir, null);
+        var moved = checkIcon(second);
+        assertEquals(replaced.sha1(), moved.sha1());
+        assertTrue(moved.revision() > replaced.revision());
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", copy.toString(),
+                "channels.default.description", "updated")), dir, null);
+        assertNotEquals(moved.sha1(), checkIcon(second).sha1());
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "icon.png",
+                "channels.default.pack-icon", "")), dir, null);
+        assertEquals(baseline.sha1(), checkIcon(null).sha1());
+    }
+
+    private BuildResult checkIcon(byte[] expected) throws Exception {
+        var result = publisher.rebuildAsync(false).get();
+        assertTrue(result.ok(), result.error());
+        try (var archive = new ZipFile(config.outputDir().resolve("merged.zip").toFile())) {
+            var entry = archive.getEntry("pack.png");
+            if (expected == null) assertNull(entry);
+            else assertArrayEquals(expected, archive.getInputStream(entry).readAllBytes());
+        }
+        return result;
+    }
+
+    private static byte[] png(int width, int height, int color) throws IOException {
+        var image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        image.setRGB(0, 0, color);
+        var out = new ByteArrayOutputStream();
+        ImageIO.write(image, "png", out);
+        return out.toByteArray();
+    }
+
+    @Test
+    void lostOrReplacedStagingIconIsRetriedForIdenticalInputs() throws Exception {
+        var source = zip("unchanged");
+        byte[] fallback = png(16, 16, 3);
+        try (var archive = java.nio.file.FileSystems.newFileSystem(source)) {
+            Files.write(archive.getPath("pack.png"), fallback);
+        }
+        byte[] original = png(16, 16, 1);
+        byte[] replacement = png(16, 16, 2);
+        Files.write(dir.resolve("icon.png"), original);
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "icon.png")), dir, null);
+        // 取来源快照时，图标已暂存但尚未传给合并器。
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        sources.put(new PackSource() {
+            public String id() { return "source"; }
+            public int priority() { return 1; }
+            public Path file() {
+                try (var paths = Files.newDirectoryStream(dir, "rps-icon-*.tmp")) {
+                    var staged = paths.iterator().next();
+                    assertArrayEquals(original, Files.readAllBytes(staged));
+                    switch (attempts.getAndIncrement()) {
+                        case 0 -> Files.delete(staged);
+                        case 1 -> Files.write(staged, replacement);
+                    }
+                    return source;
+                } catch (IOException error) {
+                    throw new AssertionError(error);
+                }
+            }
+        });
+        var missing = checkIcon(fallback);
+        var changed = checkIcon(fallback);
+        assertTrue(changed.revision() > missing.revision());
+        var recovered = checkIcon(original);
+        assertNotEquals(missing.sha1(), recovered.sha1());
+        assertEquals(recovered, checkIcon(original));
+    }
+
+    @Test
+    void unsafeAndInvalidIconsWarnWithoutBlockingPublication() throws Exception {
+        sources.put(ZipSource.of("a", zip("input"), 1));
+        var root = Files.createDirectory(dir.resolve("server"));
+        var outside = Files.write(dir.resolve("outside.png"), png(1, 1, 3));
+        var link = root.resolve("link");
+        var target = Files.createDirectory(dir.resolve("external"));
+        Files.copy(outside, target.resolve("icon.png"));
+        linkDirectory(link, target);
+        assertTrue(Files.isSameFile(target.resolve("icon.png"), link.resolve("icon.png")));
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "server/link/icon.png")), dir, null);
+        checkIcon(null); // 链接目标仍在根目录内也应拒绝。
+        Files.createFile(root.resolve("empty"));
+        Files.writeString(root.resolve("text"), "fake");
+        Files.write(root.resolve("truncated"), java.util.Arrays.copyOf(png(1, 1, 1), 33));
+        Files.write(root.resolve("large"), new byte[1_048_577]);
+        Files.write(root.resolve("wide"), png(64, 32, 1));
+        Files.write(root.resolve("oversized"), png(513, 513, 1));
+        var warnings = new ArrayList<String>();
+        log.setFilter(record -> {
+            if (record.getLevel() == java.util.logging.Level.WARNING) warnings.add(record.getMessage());
+            return true;
+        });
+        for (String name : List.of("missing", "../outside.png", outside.toString(), "link/icon.png",
+                ".", "bad\0path", "empty", "text", "truncated", "large", "wide", "oversized")) {
+            warnings.clear();
+            config = RpsConfig.load(settings(Map.of("merge.pack-icon", name,
+                    "output.dir", dir.resolve("merged").toString())), root, null);
+            checkIcon(null);
+            assertTrue(warnings.stream().anyMatch(w -> w.contains("pack-icon") && w.contains(name)), name + warnings);
+        }
+        byte[] valid = png(512, 512, 1);
+        Files.write(root.resolve("oversized"), valid);
+        checkIcon(valid);
+        Files.delete(root.resolve("oversized"));
+        checkIcon(null);
     }
 
     @Test
@@ -161,27 +296,94 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         assertFalse(Files.exists(config.outputDir().resolve("merged.zip")));
     }
 
+    private static void linkDirectory(Path link, Path target) throws Exception {
+        if (System.getProperty("os.name").startsWith("Windows")) {
+            var builder = new ProcessBuilder("pwsh", "-NoProfile", "-Command",
+                    "New-Item -ItemType Junction -Path $env:LINK_DIR -Target $env:REAL_DIR -ErrorAction Stop");
+            builder.environment().put("LINK_DIR", link.toString());
+            builder.environment().put("REAL_DIR", target.toString());
+            var process = builder.redirectErrorStream(true).start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, process.waitFor(), output);
+        } else {
+            Files.createSymbolicLink(link, target);
+        }
+        assertTrue(Files.isSameFile(link, target));
+    }
+
+    @Test
+    void stagingCleanupNeverTraversesLinkedDirectories(@TempDir Path outside) throws Exception {
+        Path staging = Files.createDirectory(outside.resolve(".rps-staging"));
+        var sentinels = List.of(outside.resolve("rps-icon-123.tmp"),
+                outside.resolve("rps-icon-" + UUID.randomUUID() + ".tmp"),
+                staging.resolve("rps-icon-123.tmp"), staging.resolve("rps-source-1.staging.zip"));
+        for (Path sentinel : sentinels) Files.writeString(sentinel, "preserve");
+        Path channel = new PackChannel("a").directory(config.outputDir());
+        Files.createDirectories(channel.getParent());
+        linkDirectory(channel, outside);
+        linkDirectory(dir.resolve("channels"), outside);
+        linkDirectory(config.outputDir().resolve(".rps-staging"), staging);
+        Files.createDirectories(outside.resolve("a/.rps-staging"));
+        Path nested = Files.writeString(outside.resolve("a/.rps-staging/rps-icon-123.tmp"), "preserve");
+        PublicationStaging.INSTANCE.clean(dir, channel);
+        for (Path sentinel : sentinels) assertEquals("preserve", Files.readString(sentinel));
+        PublicationStaging.INSTANCE.clean(dir, dir.resolve("channels/a"));
+        assertEquals("preserve", Files.readString(nested));
+        PublicationStaging.INSTANCE.clean(dir, config.outputDir());
+        for (Path sentinel : sentinels) assertEquals("preserve", Files.readString(sentinel));
+    }
+
+    @Test
+    void sharedDataFolderPreservesRegisteredIconNames() throws Exception {
+        http.close();
+        config = RpsConfig.load(settings(Map.of("output.dir", ".")), dir, null);
+        startHttp();
+        assertEquals(dir, config.outputDir());
+        Path input = dir.resolve("rps-icon-" + UUID.randomUUID() + ".tmp");
+        byte[] bytes = Files.readAllBytes(zip("registered"));
+        Files.write(input, bytes);
+        sources.put(ZipSource.of("input", input, 1));
+        BuildResult result = publisher.rebuildAsync(false).get();
+        assertTrue(result.ok(), result.error());
+        assertArrayEquals(bytes, Files.readAllBytes(input));
+    }
+
     @Test
     void onlyOwnedStagingFilesAreSweptEvenWhenSharedFilesAreInputs() throws Exception {
         var protectedFiles = new java.util.HashMap<Path, byte[]>();
         var leftovers = new java.util.ArrayList<Path>();
+        Path linked = dir.resolve("rps-icon-" + UUID.randomUUID() + ".tmp");
+        Path target = Files.createDirectory(dir.resolve("user"));
+        linkDirectory(linked, target);
+        leftovers.add(Files.createFile(dir.resolve("rps-icon-" + UUID.randomUUID() + ".tmp")));
         for (Path root : List.of(dir, config.outputDir())) {
             Path staging = Files.createDirectories(root.resolve(".rps-staging"));
+            leftovers.add(Files.createFile(staging.resolve("rps-icon-" + UUID.randomUUID() + ".tmp")));
+            leftovers.add(Files.createFile(staging.resolve("rps-icon-123.tmp")));
             for (String name : List.of("rps-merged-1.staging.zip", ".rps-merged-1.staging.zip.123.tmp",
                     "rps-source-13.staging.zip", "rps-alias-14.staging.zip", "rps-state-4.tmp", "rps-conflicts-3.tmp")) {
                 leftovers.add(Files.createFile(staging.resolve(name)));
             }
             for (String name : List.of("source.tmp", "alias.tmp", "user.tmp", "merged.zip.tmp", "state.json.tmp",
-                    "merged-12.staging.zip", "rps-source-22.staging.zip", ".rps-staging/user.tmp")) {
+                    "merged-12.staging.zip", "rps-source-22.staging.zip", ".rps-staging/user.tmp",
+                    "rps-icon-123.tmp", "rps-icon-custom.tmp", ".rps-staging/rps-icon-bad-uuid.tmp",
+                    "rps-icon-AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA.tmp")) {
                 Path path = root.resolve(name);
                 byte[] bytes = Files.readAllBytes(zip("preserve"));
                 Files.write(path, bytes);
                 protectedFiles.put(path, bytes);
             }
         }
+        Path uuidInput = config.outputDir().resolve("rps-icon-" + UUID.randomUUID() + ".tmp");
+        byte[] bytes = Files.readAllBytes(zip("registered"));
+        Files.write(uuidInput, bytes);
+        protectedFiles.put(uuidInput, bytes);
         sources.put(ZipSource.of("input", config.outputDir().resolve("source.tmp"), 1));
+        sources.put(ZipSource.of("numeric", config.outputDir().resolve("rps-icon-123.tmp"), 2));
+        sources.put(ZipSource.of("uuid", uuidInput, 3));
         BuildResult result = publisher.rebuildAsync(false).get();
         assertTrue(result.ok(), result.error());
+        assertTrue(Files.isSameFile(linked, target));
         for (Path path : leftovers) assertFalse(Files.exists(path), path.toString());
         for (var file : protectedFiles.entrySet()) assertArrayEquals(file.getValue(), Files.readAllBytes(file.getKey()));
     }
@@ -659,7 +861,7 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
 
     public RpsConfig config() { return config; }
-    public Logger logger() { return Logger.getAnonymousLogger(); }
+    public Logger logger() { return log; }
     public Path dataFolder() { return dir; }
     public StateStore stateStore() {
         if (commitWindow != null && preparedUrl != null) commitWindow.countDown();

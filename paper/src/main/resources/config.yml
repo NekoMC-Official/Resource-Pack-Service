@@ -36,7 +36,12 @@ merge:
   # auto 表示交给 rps-pack 自己判断；也可写 15 / 34 这种具体格式号
   pack-format: auto
   max-bytes: 104857600
+  # 写入合成包 pack.mcmeta 的默认描述
   description: "NekoMC 统一资源包"
+  # 空串保留来源图标。例 "server-icon.png"。相对路径从服务端根目录解析。
+  # 只允许根目录内可读普通文件，绝对路径同样受限，禁止 ..、符号链接和重解析点。
+  # 非空 PNG，最大 1 MiB，正方形且不超过 512×512。无效时告警并保留来源图标。
+  pack-icon: ""
 
 output:
   dir: "merged"
@@ -115,6 +120,9 @@ sources: []
 #     announce-required: false
 #     push-mode: force
 #     prompt: "下载附加资源"
+#     # 两项省略或为 null 时分别继承 merge.description 和 merge.pack-icon
+#     description: "附加资源"  # 显式写 "" 会在 pack.mcmeta 中写入空描述
+#     pack-icon: "packs/extra.png"  # 写 "" 可仅对本通道关闭图标覆写
 #     sources:
 #       - {id: layer, path: packs/extra.zip, priority: 10}
 # reconcile:

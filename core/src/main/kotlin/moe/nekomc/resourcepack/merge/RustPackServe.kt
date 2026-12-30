@@ -5,13 +5,13 @@ import java.io.IOException
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 
-/** 常驻 rps-pack 会话池：按可执行文件路径复用进程，失败后短期冷却再重试。 */
+/** 合并器以工作目录为图标读取边界，不同目录不能共用同一个进程。 */
 object RustPackServe {
 
     /** 失败后的冷却时长：期间直接走一次性进程，到点后允许重新尝试常驻会话。 */
     private const val RETRY_MILLIS = 60_000L
 
-    private val sessions = ConcurrentHashMap<Path, Slot>()
+    private val sessions = ConcurrentHashMap<Pair<Path, Path>, Slot>()
 
     init {
         Runtime.getRuntime().addShutdownHook(Thread({
@@ -22,9 +22,9 @@ object RustPackServe {
     /** 返回合并报告；会话不可用或处于冷却期时返回 null，调用方走一次性进程。 */
     @JvmStatic
     fun call(binary: Path, workDir: Path, frame: JsonObject, timeoutMs: Int): JsonObject? {
-        val key = binary.toAbsolutePath().normalize()
+        val key = binary.toAbsolutePath().normalize() to workDir.toAbsolutePath().normalize()
         return sessions.computeIfAbsent(key) { Slot() }.call(frame, timeoutMs) {
-            RustPackServeSession.start(key, workDir.toAbsolutePath().normalize())
+            RustPackServeSession.start(key.first, key.second)
         }
     }
 
@@ -85,7 +85,10 @@ object RustPackServe {
 
     @JvmStatic
     fun close(binary: Path) {
-        sessions.remove(binary.toAbsolutePath().normalize())?.close()
+        val path = binary.toAbsolutePath().normalize()
+        sessions.forEach { (key, slot) ->
+            if (key.first == path && sessions.remove(key, slot)) slot.close()
+        }
     }
 
     private fun closeAll() {

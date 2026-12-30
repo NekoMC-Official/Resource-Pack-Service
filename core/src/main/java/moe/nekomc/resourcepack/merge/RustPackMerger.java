@@ -15,12 +15,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import moe.nekomc.resourcepack.core.Hashing;
 import moe.nekomc.resourcepack.core.ZipSource;
 
 /**
- * 调用 rust/rps-pack 的合并实现。进程间只走 JSON：请求进 stdin，报告出 stdout。
+ * 调用 rust/rps-pack 的合并实现。合并请求和报告使用 JSON，图标快照直接传输原始字节。
  */
 public final class RustPackMerger implements Merger {
 
@@ -52,7 +53,7 @@ public final class RustPackMerger implements Merger {
                           String protectMode, String protectSalt, MergeGuards guards) {
         this.guards = guards;
         this.binary = binary.toAbsolutePath().normalize();
-        this.workDir = workDir.toAbsolutePath().normalize();
+        this.workDir = resolveWorkDir(workDir);
         this.timeoutMs = timeoutMs;
         this.policy = policy;
         this.jsonMerge = jsonMerge;
@@ -65,21 +66,72 @@ public final class RustPackMerger implements Merger {
         this.protectSalt = protectSalt == null ? "" : protectSalt;
     }
 
+    private static Path resolveWorkDir(Path directory) {
+        try {
+            return directory.toRealPath();
+        } catch (IOException | SecurityException unavailable) {
+            return directory.toAbsolutePath().normalize();
+        }
+    }
+
+    /** JDK 文件通道不公开句柄标识，交给合并器逐段打开并在同一句柄上核验、限量读取。 */
+    public byte[] readIcon(Path root, Path relative) throws IOException {
+        int limit = 1 << 20;
+        Process process = new ProcessBuilder(binary.toString(), "icon-snapshot", root.toString(), relative.toString())
+                .directory(workDir.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            var input = process.getInputStream();
+            var read = new FutureTask<>(() -> input.readNBytes(limit + 1));
+            Thread.startVirtualThread(read);
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                throw new IOException("图标读取超时");
+            }
+            if (process.exitValue() == 64) {
+                throw new MergeUnavailableException("rps-pack 不支持 pack-icon 安全快照，请更新可执行文件");
+            }
+            byte[] bytes = read.get(timeoutMs, TimeUnit.MILLISECONDS);
+            if (process.exitValue() != 0) throw new IOException(new String(bytes, StandardCharsets.UTF_8).strip());
+            if (bytes.length == 0 || bytes.length > limit) throw new IOException("文件须非空且不超过 1 MiB");
+            return bytes;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("图标读取中断", error);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException error) {
+            throw new IOException("图标读取失败", error);
+        } finally {
+            process.destroyForcibly();
+            process.getInputStream().close();
+        }
+    }
+
     @Override
     public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile)
             throws IOException {
+        return merge(sources, formatOverride, description, stagingFile, null);
+    }
+
+    @Override
+    public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile, Path packIcon)
+            throws IOException {
+        return merge(sources, formatOverride, description, stagingFile, packIcon, null);
+    }
+
+    public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile,
+                             Path packIcon, String iconSha1) throws IOException {
         if (!Files.isRegularFile(binary)) {
             throw new MergeUnavailableException("找不到 rps-pack 可执行文件：" + binary);
         }
         Path output = stagingFile.toAbsolutePath();
         long started = System.nanoTime();
-        JsonObject served = RustPackServe.call(
-                binary,
-                workDir,
-                serveFrame(sources, formatOverride, description, stagingFile),
-                timeoutMs);
+        JsonObject request = request(sources, formatOverride, description);
+        if (packIcon != null) request.addProperty("pack_icon", packIcon.toAbsolutePath().toString());
+        if (iconSha1 != null) request.addProperty("pack_icon_sha1", iconSha1);
+        JsonObject frame = new JsonObject();
+        frame.addProperty("output", output.toString());
+        frame.add("request", request);
+        JsonObject served = RustPackServe.call(binary, workDir, frame, timeoutMs);
         if (served != null) {
-            MergeResult merged = result(served.toString(), started, output);
+            MergeResult merged = result(served.toString(), started, output, packIcon != null);
             verifyReadable(output);
             return merged;
         }
@@ -93,7 +145,7 @@ public final class RustPackMerger implements Merger {
             throw new MergeUnavailableException("无法启动 rps-pack：" + error.getMessage(), error);
         }
         try (Writer stdin = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8)) {
-            stdin.write(request(sources, formatOverride, description).toString());
+            stdin.write(request.toString());
         } catch (IOException error) {
             process.destroyForcibly();
             throw new MergeUnavailableException("写入 rps-pack 请求失败：" + error.getMessage(), error);
@@ -140,7 +192,7 @@ public final class RustPackMerger implements Merger {
             if (exit != 0) {
                 throw new MergeUnavailableException("rps-pack 退出码 " + exit + "：" + stderr);
             }
-            MergeResult merged = result(stdout, started, output);
+            MergeResult merged = result(stdout, started, output, packIcon != null);
             verifyReadable(output);
             return merged;
         } finally {
@@ -206,14 +258,7 @@ public final class RustPackMerger implements Merger {
         return request;
     }
 
-    private JsonObject serveFrame(List<ZipSource> sources, int formatOverride, String description, Path stagingFile) {
-        JsonObject frame = new JsonObject();
-        frame.addProperty("output", stagingFile.toAbsolutePath().toString());
-        frame.add("request", request(sources, formatOverride, description));
-        return frame;
-    }
-
-    private MergeResult result(String stdout, long started, Path output) {
+    MergeResult result(String stdout, long started, Path output, boolean hasIcon) {
         JsonObject json;
         try {
             json = JsonParser.parseString(stdout.strip()).getAsJsonObject();
@@ -223,6 +268,9 @@ public final class RustPackMerger implements Merger {
         if (!json.has("ok") || !json.get("ok").getAsBoolean()) {
             throw new MergeUnavailableException("rps-pack 合并失败："
                     + (json.has("error") ? json.get("error").getAsString() : "未给出原因"));
+        }
+        if (hasIcon && !bool(json, "pack_icon_checked", false)) {
+            throw new MergeUnavailableException("rps-pack 未确认 pack-icon，请更新可执行文件");
         }
         if ((!guards.paths().isEmpty() || guards.target() != null)
                 && (!json.has("guards_checked") || !json.get("guards_checked").getAsBoolean())) {
@@ -272,11 +320,16 @@ public final class RustPackMerger implements Merger {
         }
         long bytes = json.get("bytes").getAsLong();
         int entries = json.get("entries").getAsInt();
+        var iconStatus = !hasIcon ? MergeResult.IconStatus.NONE : switch (text(json, "pack_icon_status", "")) {
+            case "applied" -> MergeResult.IconStatus.APPLIED;
+            case "invalid" -> MergeResult.IconStatus.INVALID;
+            default -> MergeResult.IconStatus.IO_ERROR;
+        };
         return new MergeResult(
                 output,
                 sha1,
-        bytes,
-        entries,
+                bytes,
+                entries,
                 json.has("deduped") ? json.get("deduped").getAsInt() : 0,
                 integer(json, "format", 0),
                 integer(json, "format_min", 0),
@@ -287,7 +340,7 @@ public final class RustPackMerger implements Merger {
                 warnings,
                 json.has("rawBytes") ? json.get("rawBytes").getAsLong() : 0L,
                 integer(json, "rawCopied", 0),
-                millis);
+                millis, iconStatus);
     }
 
     private static String sha1(JsonObject json, Path output, List<String> warnings) {

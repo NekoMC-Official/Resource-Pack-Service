@@ -27,10 +27,12 @@ pub const MAX_TOTAL_ENTRIES: usize = 500_000;
 const RAW_BUFFER: usize = 256 * 1024;
 
 /// 大于这个体积的来源才提示顺序读：小包是「多文件、随机 seek」，顺序提示反而伤命中率。
+#[cfg(windows)]
 const SEQUENTIAL_HINT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 打开来源文件：大文件在 Windows 下带 FILE_FLAG_SEQUENTIAL_SCAN。
 fn open_source(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
     let large = std::fs::metadata(path)
         .map(|meta| meta.len() >= SEQUENTIAL_HINT_BYTES)
         .unwrap_or(false);

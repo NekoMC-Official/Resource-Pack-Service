@@ -1,5 +1,6 @@
 package moe.nekomc.resourcepack.merge;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -7,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.gson.JsonParser;
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -18,7 +20,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
+import javax.imageio.ImageIO;
 import moe.nekomc.resourcepack.core.Hashing;
+import moe.nekomc.resourcepack.core.PublicationStaging;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.pack.EntryManifest;
 import org.junit.jupiter.api.Assumptions;
@@ -49,6 +53,19 @@ class RustPackMergerTest {
 
     private static RustPackMerger merger() {
         return new RustPackMerger(requireBinary(), Path.of(".").toAbsolutePath(), 60_000, "override", true, "off", "");
+    }
+
+    @Test
+    void legacyMergerAndReportsOnlyAcceptRequestsWithoutIcons(@TempDir Path dir) throws IOException {
+        var merger = new RustPackMerger(dir, dir, 5000, "override", true, "off", "");
+        String report = "{\"ok\":true,\"bytes\":1,\"entries\":1,\"sha1\":\"" + "0".repeat(40) + "\"}";
+        Merger legacy = (sources, format, description, out) -> merger.result(report, 0, out, false);
+        assertEquals(MergeResult.IconStatus.NONE, legacy.merge(List.of(), 0, "", dir, null).iconStatus());
+        assertThrows(MergeUnavailableException.class, () -> legacy.merge(List.of(), 0, "", dir, dir));
+        var failure = assertThrows(MergeUnavailableException.class, () -> merger.result(report, 0, dir, true));
+        assertTrue(failure.getMessage().contains("pack-icon"));
+        String noStatus = report.replace("{", "{\"pack_icon_checked\":true,");
+        assertEquals(MergeResult.IconStatus.IO_ERROR, merger.result(noStatus, 0, dir, true).iconStatus());
     }
 
     @Test
@@ -83,12 +100,81 @@ class RustPackMergerTest {
         var sources = List.of(new ZipSource("a", true, input, "", 0, List.of()));
         try {
             Path out = dir.resolve("out.zip");
-            var result = merger.merge(sources, 46, "test", out);
+            var result = mergeWithIcon(merger, sources, work, out);
             assertEquals("x", readEntry(out, "assets/x.txt"));
             assertEquals(Hashing.sha1Hex(out), result.sha1());
         } finally {
             RustPackServe.close(binary);
         }
+    }
+
+    @Test
+    void rootAliasAcceptsRealStagingPathAndRejectsChildLinks(@TempDir Path dir) throws Exception {
+        var binary = requireBinary();
+        Path real = Files.createDirectory(dir.resolve("real"));
+        Path link = dir.resolve("link");
+        Path outside = Files.createDirectory(dir.resolve("outside"));
+        if (System.getProperty("os.name").startsWith("Windows")) {
+            var junctions = new ProcessBuilder("pwsh", "-NoProfile", "-Command",
+                    "New-Item -ItemType Junction -Path link -Target (Resolve-Path real).Path -ErrorAction Stop; "
+                    + "New-Item -ItemType Junction -Path real/escape -Target (Resolve-Path outside).Path -ErrorAction Stop")
+                    .directory(dir.toFile()).redirectErrorStream(true).start();
+            String output = new String(junctions.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, junctions.waitFor(), output);
+        } else {
+            Files.createSymbolicLink(link, real);
+            Files.createSymbolicLink(real.resolve("escape"), outside);
+        }
+        assertTrue(Files.isSameFile(link.resolve("escape"), outside));
+        var merger = new RustPackMerger(binary, link, 10_000, "strict", true, "off", "");
+        var out = dir.resolve("out.zip");
+        assertEquals(real.toRealPath(), merger.oneShot(out).directory().toPath());
+        var icon = real.resolve("icon.png");
+        ImageIO.write(new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB), "png", icon.toFile());
+        Files.copy(icon, outside.resolve("icon.png"));
+        byte[] bytes = merger.readIcon(link, Path.of("icon.png"));
+        assertArrayEquals(Files.readAllBytes(icon), bytes);
+        assertThrows(IOException.class, () -> merger.readIcon(link, Path.of("escape/icon.png")));
+        var staged = PublicationStaging.INSTANCE.writeIcon(link, bytes, new java.util.ArrayList<>());
+        assertEquals(real.toRealPath(), staged.getParent());
+        var input = zip(dir.resolve("source.zip"), Map.of("pack.png", "old"));
+        try {
+            var result = merger.merge(List.of(ZipSource.of("base", input, 0)), 46, "", out, staged, Hashing.sha1Hex(bytes));
+            assertEquals(MergeResult.IconStatus.APPLIED, result.iconStatus(), result.warnings().toString());
+            try (var archive = new ZipFile(out.toFile())) {
+                assertArrayEquals(bytes, archive.getInputStream(archive.getEntry("pack.png")).readAllBytes());
+            }
+            PublicationStaging.INSTANCE.cleanIconSnapshots(link);
+            assertFalse(Files.exists(staged));
+        } finally {
+            RustPackServe.close(binary);
+        }
+    }
+
+    @Test
+    void serveRespectsEachWorkingDirectoryForTheSameBinary(@TempDir Path dir) throws IOException {
+        Path binary = requireBinary();
+        var input = zip(dir.resolve("source.zip"), Map.of("pack.png", "old"));
+        try {
+            for (String name : List.of("a", "b")) {
+                Path work = Files.createDirectory(dir.resolve(name));
+                var merger = new RustPackMerger(binary, work, 10_000, "strict", true, "off", "");
+                mergeWithIcon(merger, List.of(ZipSource.of("a", input, 0)), work, work.resolve("out.zip"));
+            }
+        } finally {
+            RustPackServe.close(binary);
+        }
+    }
+
+    private static MergeResult mergeWithIcon(RustPackMerger merger, List<ZipSource> sources, Path work, Path out)
+            throws IOException {
+        Path icon = work.resolve("icon.png");
+        ImageIO.write(new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB), "png", icon.toFile());
+        var result = merger.merge(sources, 46, "test", out, icon);
+        try (var zip = new ZipFile(out.toFile())) {
+            assertArrayEquals(Files.readAllBytes(icon), zip.getInputStream(zip.getEntry("pack.png")).readAllBytes());
+        }
+        return result;
     }
 
     @Test

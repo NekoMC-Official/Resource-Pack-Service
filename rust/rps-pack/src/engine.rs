@@ -3,6 +3,7 @@
 //! S2：不把来源整包读进内存。决策阶段只持有条目元数据与胜者索引；需要内容时
 //! 才解压（JSON 合并、SHA-1 判定），写出阶段默认把来源里已压缩的字节直拷。
 
+use crate::icon::{self, Status};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -338,6 +339,33 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
     let mut entries: BTreeMap<String, Winner> = BTreeMap::new();
     let mut conflicts: BTreeMap<String, ConflictState> = BTreeMap::new();
     let mut warnings: Vec<String> = Vec::new();
+    let (icon, pack_icon_status) = match request.pack_icon.as_deref().filter(|s| !s.is_empty()) {
+        None => (None, Status::None),
+        Some(path) => match icon::read(project_root, Path::new(path)) {
+            Err(error) => {
+                warnings.push(format!("跳过 pack-icon 覆写 {path}：{error}"));
+                (None, Status::IoError)
+            }
+            Ok(bytes)
+                if request
+                    .pack_icon_sha1
+                    .as_ref()
+                    .is_some_and(|expected| &sha1_bytes(&bytes) != expected) =>
+            {
+                warnings.push(format!(
+                    "跳过 pack-icon 覆写 {path}：暂存内容与快照摘要不符"
+                ));
+                (None, Status::IoError)
+            }
+            Ok(bytes) => match icon::validate(&bytes) {
+                Ok(()) => (Some(bytes), Status::Applied),
+                Err(error) => {
+                    warnings.push(format!("跳过 pack-icon 覆写 {path}：{error}"));
+                    (None, Status::Invalid)
+                }
+            },
+        },
+    };
     if request.protect && request.protect_salt.trim().is_empty() {
         warnings.push("protect=true 但 protect_salt 为空，已按明文写出".to_string());
     }
@@ -348,7 +376,7 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
         // 按来源逐个取走元数据：名字直接移进胜者表，不再逐条克隆一份字符串。
         let mut metas = std::mem::take(&mut readers[rank].entries);
         for meta in metas.drain(..) {
-            if meta.name == PACK_MC_META {
+            if meta.name == PACK_MC_META || (icon.is_some() && meta.name == PACK_ICON) {
                 continue;
             }
             let duplicate = insert(
@@ -370,6 +398,12 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
         readers[rank].release_archive();
     }
 
+    if let Some(bytes) = icon {
+        entries.insert(
+            PACK_ICON.to_string(),
+            Winner::owned(bytes, usize::MAX, "rps-pack", i64::MAX),
+        );
+    }
     entries.insert(
         PACK_MC_META.to_string(),
         Winner::owned(built_bytes, usize::MAX, "rps-pack", i64::MAX),
@@ -425,6 +459,8 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
         .collect();
     Ok(Report {
         guards_checked: true,
+        pack_icon_checked: true,
+        pack_icon_status,
         ok: true,
         sha1: sha1_hex,
         bytes,

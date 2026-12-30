@@ -18,13 +18,14 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import moe.nekomc.resourcepack.api.BuildResult
+import moe.nekomc.resourcepack.config.RpsConfig
 import moe.nekomc.resourcepack.core.Hashing
 import moe.nekomc.resourcepack.core.PublicationStaging
 import moe.nekomc.resourcepack.core.ZipSource
 import moe.nekomc.resourcepack.delivery.ChannelDelivery
 import moe.nekomc.resourcepack.delivery.FanoutController
 import moe.nekomc.resourcepack.merge.MergeResult
-import moe.nekomc.resourcepack.merge.Merger
+import moe.nekomc.resourcepack.merge.RustPackMerger
 import moe.nekomc.resourcepack.merge.MergeUnavailableException
 import moe.nekomc.resourcepack.merge.Mergers
 
@@ -292,16 +293,51 @@ class PackPublisher(private val plugin: PackHost) {
     @JvmOverloads
     fun diffReport(limit: Int = 20): List<String> = EntryManifest.report(reportDir(plugin.config().outputDir()), limit)
 
+    private data class Icon(val file: Path, val sha1: String)
+
+    private fun snapshotIcon(config: RpsConfig, merger: RustPackMerger,
+                             fingerprint: SourceFingerprint, temporary: MutableList<Path>): Icon? {
+        val name = config.packIcon()
+        fingerprint.add("pack-icon").add(name)
+        try {
+            val path = Path.of(name)
+            require(path.none { it.toString() == ".." }) { "路径不能包含 .." }
+            val root = config.serverRoot.toRealPath()
+            val relative = when {
+                !path.isAbsolute -> path
+                path.startsWith(config.serverRoot) -> config.serverRoot.relativize(path)
+                path.startsWith(root) -> root.relativize(path)
+                else -> throw IllegalArgumentException("路径超出服务端根目录")
+            }
+            require(relative.toString().isNotEmpty()) { "缺少图标文件名" }
+            val bytes = merger.readIcon(root, relative)
+            val sha1 = Hashing.sha1Hex(bytes)
+            val copy = PublicationStaging.writeIcon(plugin.dataFolder(), bytes, temporary)
+            fingerprint.add(root.resolve(relative).toString()).add(sha1)
+            return Icon(copy, sha1)
+        } catch (error: MergeUnavailableException) {
+            throw error
+        } catch (error: Exception) {
+            plugin.logger().warning("通道 ${channel.id()} 跳过 pack-icon 覆写 $name：" + detail(error))
+            return null
+        }
+    }
+
     private fun build(announce: Boolean) {
         val config = plugin.config()
         val output = config.outputDir()
         Files.createDirectories(output)
         if (!cleaned) {
-            PublicationStaging.clean(output)
+            val dataFolder = plugin.dataFolder()
+            PublicationStaging.clean(dataFolder, output)
             if (plugin is ChannelRuntime && channel.id() != "default") {
-                PublicationStaging.clean(plugin.folder)
-                PublicationStaging.clean(reportDir(output))
-            } else PublicationStaging.clean(plugin.dataFolder())
+                PublicationStaging.clean(dataFolder, plugin.folder)
+                PublicationStaging.clean(dataFolder, reportDir(output))
+            } else if (!Files.isSameFile(dataFolder, output)) {
+                // 数据目录兼作共享输出时，根目录中的同名文件可能是已登记的来源。
+                PublicationStaging.clean(dataFolder, dataFolder)
+                PublicationStaging.cleanIconSnapshots(dataFolder)
+            }
             cleaned = true
         }
         val sources = (plugin.registry().ordered() + community.get()).filter { it.enabled() }
@@ -311,6 +347,9 @@ class PackPublisher(private val plugin: PackHost) {
 
         try {
             val fingerprint = SourceFingerprint.create().add(config.packFormat().toString()).add(config.description())
+            val engine by lazy { merger() }
+            val icon = if (config.packIcon().isEmpty() || sources.isEmpty()) null
+                else snapshotIcon(config, engine, fingerprint, temporary)
             val included = linkedMapOf<String, String>()
             val zips = sources.map { source ->
                 val id = source.id()
@@ -343,8 +382,13 @@ class PackPublisher(private val plugin: PackHost) {
             }
 
             val created = if (zips.isEmpty()) null else staging("merged")
-            val result = created?.let { merger().merge(zips, config.packFormat(), config.description(), it) }
-            result?.warnings()?.forEach { plugin.logger().warning(it) }
+            val result = created?.let {
+                engine.merge(zips, config.packFormat(), config.description(), it, icon?.file, icon?.sha1)
+            }
+            result?.warnings()?.forEach { warning ->
+                plugin.logger().warning(if (icon == null) warning
+                    else warning.replace(icon.file.toAbsolutePath().toString(), "(${channel.id()}) ${config.packIcon()}"))
+            }
             if (result != null && result.bytes() > config.maxBytes()) {
                 error("合成包 ${result.bytes()} 字节，超过 merge.max-bytes=${config.maxBytes()}")
             }
@@ -403,7 +447,7 @@ class PackPublisher(private val plugin: PackHost) {
                 if (result != null && previous.ready() && sha1 != previous.sha1()) fanoutRef.getAndSet(null)?.close()
                 current.set(Publication(PackSnapshot(url, sha1, state.generation(), result?.bytes() ?: 0L,
                     result?.entries() ?: 0, builtAt, result?.summary() ?: "无有效来源", "", state.revision(), included), true))
-                lastFingerprint = key
+                lastFingerprint = if (result?.iconStatus() == MergeResult.IconStatus.IO_ERROR) null else key
                 changed
             }
             try {
@@ -492,8 +536,8 @@ class PackPublisher(private val plugin: PackHost) {
         }
     }
 
-    private fun merger(): Merger =
-        Mergers.rust(plugin.config(), plugin.engineConfig(), plugin.dataFolder(), plugin.logger())
+    private fun merger(): RustPackMerger =
+        Mergers.rustMerger(plugin.config(), plugin.engineConfig(), plugin.dataFolder(), plugin.logger())
 
     companion object {
 
