@@ -13,7 +13,7 @@ echo '{"format":0,"description":"test","policy":"override","json_merge":true,
 ```
 
 - `--request -` 从 stdin 读 UTF-8 JSON；也可传文件路径。
-- `--pack-icon <path>` 优先于请求中的 `pack_icon`。一次性请求与 `serve` 帧均可省略该字段。仅允许工作目录内的普通文件，拒绝 `..` 与越界链接。非空 PNG 最大 1 MiB，宽高相等且不超过 512 像素。无效文件在 `warnings` 中报告并跳过覆写，`pack_icon_checked: true` 表示支持这项校验。
+- `--pack-icon <path>` 优先于请求中的 `pack_icon`。一次性请求与 `serve` 帧均可省略该字段。仅允许工作目录内的普通文件，拒绝 `..`、符号链接和重解析点。非空 PNG 最大 1 MiB，宽高相等且不超过 512 像素。无效文件在 `warnings` 中报告并跳过覆写，`pack_icon_checked: true` 表示支持这项校验。可选 `pack_icon_sha1` 用于核对暂存字节。`pack_icon_status` 返回 `none`、`applied`、`invalid` 或 `io_error`。读取失败和摘要不符均返回 `io_error`，调用方应在下次构建重试。
 - 成功 exit 0，stdout 一行 JSON：`{ok:true, sha1, bytes, entries, deduped, format,
   format_min, format_max, conflicts, warnings, millis}`。
 - 失败 exit 2，stdout 一行 `{ok:false,error}`，诊断写 stderr。

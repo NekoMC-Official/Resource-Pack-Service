@@ -15,12 +15,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import moe.nekomc.resourcepack.core.Hashing;
 import moe.nekomc.resourcepack.core.ZipSource;
 
 /**
- * 调用 rust/rps-pack 的合并实现。进程间只走 JSON：请求进 stdin，报告出 stdout。
+ * 调用 rust/rps-pack 的合并实现。合并请求和报告使用 JSON，图标快照直接传输原始字节。
  */
 public final class RustPackMerger implements Merger {
 
@@ -65,9 +66,50 @@ public final class RustPackMerger implements Merger {
         this.protectSalt = protectSalt == null ? "" : protectSalt;
     }
 
+    /** JDK 文件通道不公开句柄标识，交给合并器逐段打开并在同一句柄上核验、限量读取。 */
+    public byte[] readIcon(Path root, Path relative) throws IOException {
+        int limit = 1 << 20;
+        Process process = new ProcessBuilder(binary.toString(), "icon-snapshot", root.toString(), relative.toString())
+                .directory(workDir.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            var input = process.getInputStream();
+            var read = new FutureTask<>(() -> input.readNBytes(limit + 1));
+            Thread.startVirtualThread(read);
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                throw new IOException("图标读取超时");
+            }
+            if (process.exitValue() == 64) {
+                throw new MergeUnavailableException("rps-pack 不支持 pack-icon 安全快照，请更新可执行文件");
+            }
+            byte[] bytes = read.get(timeoutMs, TimeUnit.MILLISECONDS);
+            if (process.exitValue() != 0) throw new IOException(new String(bytes, StandardCharsets.UTF_8).strip());
+            if (bytes.length == 0 || bytes.length > limit) throw new IOException("文件须非空且不超过 1 MiB");
+            return bytes;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("图标读取中断", error);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException error) {
+            throw new IOException("图标读取失败", error);
+        } finally {
+            process.destroyForcibly();
+            process.getInputStream().close();
+        }
+    }
+
+    @Override
+    public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile)
+            throws IOException {
+        return merge(sources, formatOverride, description, stagingFile, null);
+    }
+
     @Override
     public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile, Path packIcon)
             throws IOException {
+        return merge(sources, formatOverride, description, stagingFile, packIcon, null);
+    }
+
+    public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile,
+                             Path packIcon, String iconSha1) throws IOException {
         if (!Files.isRegularFile(binary)) {
             throw new MergeUnavailableException("找不到 rps-pack 可执行文件：" + binary);
         }
@@ -75,6 +117,7 @@ public final class RustPackMerger implements Merger {
         long started = System.nanoTime();
         JsonObject request = request(sources, formatOverride, description);
         if (packIcon != null) request.addProperty("pack_icon", packIcon.toAbsolutePath().toString());
+        if (iconSha1 != null) request.addProperty("pack_icon_sha1", iconSha1);
         JsonObject frame = new JsonObject();
         frame.addProperty("output", output.toString());
         frame.add("request", request);
@@ -207,7 +250,7 @@ public final class RustPackMerger implements Merger {
         return request;
     }
 
-    private MergeResult result(String stdout, long started, Path output, boolean hasIcon) {
+    MergeResult result(String stdout, long started, Path output, boolean hasIcon) {
         JsonObject json;
         try {
             json = JsonParser.parseString(stdout.strip()).getAsJsonObject();
@@ -269,11 +312,16 @@ public final class RustPackMerger implements Merger {
         }
         long bytes = json.get("bytes").getAsLong();
         int entries = json.get("entries").getAsInt();
+        var iconStatus = !hasIcon ? MergeResult.IconStatus.NONE : switch (text(json, "pack_icon_status", "")) {
+            case "applied" -> MergeResult.IconStatus.APPLIED;
+            case "invalid" -> MergeResult.IconStatus.INVALID;
+            default -> MergeResult.IconStatus.IO_ERROR;
+        };
         return new MergeResult(
                 output,
                 sha1,
-        bytes,
-        entries,
+                bytes,
+                entries,
                 json.has("deduped") ? json.get("deduped").getAsInt() : 0,
                 integer(json, "format", 0),
                 integer(json, "format_min", 0),
@@ -284,7 +332,7 @@ public final class RustPackMerger implements Merger {
                 warnings,
                 json.has("rawBytes") ? json.get("rawBytes").getAsLong() : 0L,
                 integer(json, "rawCopied", 0),
-                millis);
+                millis, iconStatus);
     }
 
     private static String sha1(JsonObject json, Path output, List<String> warnings) {

@@ -15,7 +15,10 @@ import moe.nekomc.resourcepack.config.RpsConfig
 object Mergers {
 
     @JvmStatic
-    fun rust(config: RpsConfig, engine: EngineConfig, dataFolder: Path, logger: Logger): Merger {
+    fun rust(config: RpsConfig, engine: EngineConfig, dataFolder: Path, logger: Logger): Merger =
+        rustMerger(config, engine, dataFolder, logger)
+
+    internal fun rustMerger(config: RpsConfig, engine: EngineConfig, dataFolder: Path, logger: Logger): RustPackMerger {
         var binary = engine.rustBinary().toAbsolutePath().normalize()
         if (!Files.isRegularFile(binary)) {
             val bundled = BundledRust.ensure(dataFolder, logger)

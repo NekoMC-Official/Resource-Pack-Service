@@ -3,8 +3,8 @@
 //! S2：不把来源整包读进内存。决策阶段只持有条目元数据与胜者索引；需要内容时
 //! 才解压（JSON 合并、SHA-1 判定），写出阶段默认把来源里已压缩的字节直拷。
 
+use crate::icon::{self, Status};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,44 +24,6 @@ use crate::writer::{WriteStats, ZipArchiveWriter};
 
 pub const PACK_MC_META: &str = "pack.mcmeta";
 pub const PACK_ICON: &str = "pack.png";
-
-fn read_icon(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::{Error, ErrorKind::InvalidData};
-    const LIMIT: u64 = 1 << 20;
-    if path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        return Err(Error::new(InvalidData, "路径不能包含 .."));
-    }
-    let root = root.canonicalize()?;
-    let file = root.join(path).canonicalize()?;
-    if !file.starts_with(&root) || !file.is_file() {
-        return Err(Error::new(InvalidData, "必须是工作目录内的普通文件"));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(file)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() as u64 > LIMIT {
-        return Err(Error::new(InvalidData, "文件须非空且不超过 1 MiB"));
-    }
-    // 先检查 IHDR 再分配像素缓冲。只验证解码，写入原始文件字节。
-    let mut decoder = png::Decoder::new(Cursor::new(&bytes));
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
-    let header = decoder.read_header_info()?;
-    if header.width != header.height || !(1..=512).contains(&header.width) {
-        return Err(Error::new(InvalidData, "PNG 必须为 1 至 512 像素的正方形"));
-    }
-    let mut reader = decoder.read_info()?;
-    let size = reader
-        .output_buffer_size()
-        .ok_or_else(|| Error::new(InvalidData, "PNG 尺寸无效"))?;
-    reader.next_frame(&mut vec![0; size])?;
-    reader.finish()?;
-    Ok(bytes)
-}
 
 /// 压缩级别固定，保证同样输入得到同样字节。
 const DEFLATE_LEVEL: u32 = 6;
@@ -377,17 +339,33 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
     let mut entries: BTreeMap<String, Winner> = BTreeMap::new();
     let mut conflicts: BTreeMap<String, ConflictState> = BTreeMap::new();
     let mut warnings: Vec<String> = Vec::new();
-    let icon = request
-        .pack_icon
-        .as_deref()
-        .filter(|path| !path.is_empty())
-        .and_then(|path| {
-            read_icon(project_root, Path::new(path))
-                .map_err(|error| {
+    let (icon, pack_icon_status) = match request.pack_icon.as_deref().filter(|s| !s.is_empty()) {
+        None => (None, Status::None),
+        Some(path) => match icon::read(project_root, Path::new(path)) {
+            Err(error) => {
+                warnings.push(format!("跳过 pack-icon 覆写 {path}：{error}"));
+                (None, Status::IoError)
+            }
+            Ok(bytes)
+                if request
+                    .pack_icon_sha1
+                    .as_ref()
+                    .is_some_and(|expected| &sha1_bytes(&bytes) != expected) =>
+            {
+                warnings.push(format!(
+                    "跳过 pack-icon 覆写 {path}：暂存内容与快照摘要不符"
+                ));
+                (None, Status::IoError)
+            }
+            Ok(bytes) => match icon::validate(&bytes) {
+                Ok(()) => (Some(bytes), Status::Applied),
+                Err(error) => {
                     warnings.push(format!("跳过 pack-icon 覆写 {path}：{error}"));
-                })
-                .ok()
-        });
+                    (None, Status::Invalid)
+                }
+            },
+        },
+    };
     if request.protect && request.protect_salt.trim().is_empty() {
         warnings.push("protect=true 但 protect_salt 为空，已按明文写出".to_string());
     }
@@ -482,6 +460,7 @@ pub fn merge(request: &Request, project_root: &Path, output: &Path) -> Result<Re
     Ok(Report {
         guards_checked: true,
         pack_icon_checked: true,
+        pack_icon_status,
         ok: true,
         sha1: sha1_hex,
         bytes,

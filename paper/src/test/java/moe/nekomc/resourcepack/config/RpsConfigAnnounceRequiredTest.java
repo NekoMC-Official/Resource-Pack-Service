@@ -52,6 +52,7 @@ class RpsConfigAnnounceRequiredTest {
                   a: {pack-icon: local.png, description: local}
                   b: {pack-icon: ''}
                   c: {pack-icon: null, description: null}
+                  d: {description: ''}
                 """);
         var source = new BukkitConfigSource(yaml);
         var channels = RpsConfig.loadChannels(source, Paths.get("."), null).getActive();
@@ -61,6 +62,7 @@ class RpsConfigAnnounceRequiredTest {
         assertEquals("global", channels.get("b").description());
         assertEquals("global.png", channels.get("c").packIcon());
         assertEquals("global", channels.get("c").description());
+        assertEquals("", channels.get("d").description());
         for (String key : java.util.List.of("merge.pack-icon", "channels.a.pack-icon", "channels.a.description")) {
             yaml.set(key, 1);
             assertThrows(IllegalArgumentException.class, () -> RpsConfig.loadChannels(source, Paths.get("."), null));

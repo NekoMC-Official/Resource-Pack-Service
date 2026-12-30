@@ -201,7 +201,7 @@ reconcile:
 ~~~
 
 - ID 匹配 `[a-z0-9_-]+`。`default` 常驻。通道继承 `provider` 和 `push.mode`，可单独改写上例各项及 `reject-message`。通道显式设置 `required` 时，未写的 `announce-required` 跟随该值。
-- 客户端资源包列表显示的描述和图标可分别用 `channels.<name>.description` 和 `channels.<name>.pack-icon` 设置。省略或填 `null` 时继承全局值。图标填 `""` 可对该通道关闭覆写，恢复来源图标。两项均须为字符串，类型错误时拒绝重载并保留旧配置。
+- 客户端资源包列表显示的描述和图标可分别用 `channels.<name>.description` 和 `channels.<name>.pack-icon` 设置。省略或填 `null` 时继承全局值。描述填 `""` 会写入空描述，图标填 `""` 会关闭本通道覆写，恢复来源图标。两项均须为字符串，类型错误时拒绝重载并保留旧配置。
 - 进服时每个已发布的非空通道都推送。受管通道还没有可用包时先撤回旧 UUID，首建成功后再补推给仍在线的玩家。示例中本服未启用 `seasonal`，会按它的 UUID 撤包。返回启用了该通道的服务器会重新收到它。只把本服务负责的 ID 放入托管清单，清单本身不会创建通道。
 - UUID 默认由 UTF-8 字符串 `rps:channel:<id>` 经 `UUID.nameUUIDFromBytes` 生成。可设 `channels.extra.uuid`。其它服务器只需在 `reconcile.managed-channels` 改用映射，例如 `{default: "", extra: "b8c72f14-8cab-45c5-b55a-c40d2e014410"}`。空串沿用本地配置或确定性 UUID。全网同名通道应使用相同 UUID，不同 ID 不得共用 UUID。
 - `/rps reload` 校验配置后增删通道。遇到非法配置（如 ID、UUID、策略或地址无效）时拒绝重载并保留原配置。下线会撤掉原 UUID，清空来源会关闭该通道下载并撤包。普通命令面向 `default`，玩家可用 `/rps push @extra` 重新加载附加包。
@@ -236,7 +236,7 @@ reconcile:
 | `output.dir` | `merged` | 相对服务端根目录，存放摘要文件、兼容文件 `merged.zip` 与条目清单 |
 | `startup.serve-before-ready` | `false` | 首次发布前内置 HTTP 返回 503。开启后允许通过兼容路径读取上次的文件 |
 
-图标路径与 `sources[].path` 一样从服务端根目录解析。图标必须是该目录内可读的普通文件，绝对路径也受此限制。禁止 `..` 路径段和指向目录外的链接。文件须为非空 PNG，最多 1 MiB（1,048,576 字节），宽高相等且每边为 1 至 512 像素。文件缺失、越界、不可读或格式不符时只告警，继续按来源图标规则合包。替换图标后执行 `/rps reload` 或重建，即使文件大小和修改时间不变也会重新检查内容。
+图标路径与 `sources[].path` 一样从服务端根目录解析。图标必须是该目录内可读的普通文件，绝对路径也受此限制。禁止 `..` 路径段、符号链接和 Windows 重解析点，即使目标仍在根目录内。文件须为非空 PNG，最多 1 MiB（1,048,576 字节），宽高相等且每边为 1 至 512 像素。文件缺失、越界、不可读或格式不符时只告警，继续按来源图标规则合包。替换图标后执行 `/rps reload` 或重建，即使文件大小和修改时间不变也会重新检查内容。
 
 ### community
 

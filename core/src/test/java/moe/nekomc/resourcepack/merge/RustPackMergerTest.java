@@ -55,6 +55,19 @@ class RustPackMergerTest {
     }
 
     @Test
+    void legacyMergerAndReportsOnlyAcceptRequestsWithoutIcons(@TempDir Path dir) throws IOException {
+        var merger = new RustPackMerger(dir, dir, 5000, "override", true, "off", "");
+        String report = "{\"ok\":true,\"bytes\":1,\"entries\":1,\"sha1\":\"" + "0".repeat(40) + "\"}";
+        Merger legacy = (sources, format, description, out) -> merger.result(report, 0, out, false);
+        assertEquals(MergeResult.IconStatus.NONE, legacy.merge(List.of(), 0, "", dir, null).iconStatus());
+        assertThrows(MergeUnavailableException.class, () -> legacy.merge(List.of(), 0, "", dir, dir));
+        var failure = assertThrows(MergeUnavailableException.class, () -> merger.result(report, 0, dir, true));
+        assertTrue(failure.getMessage().contains("pack-icon"));
+        String noStatus = report.replace("{", "{\"pack_icon_checked\":true,");
+        assertEquals(MergeResult.IconStatus.IO_ERROR, merger.result(noStatus, 0, dir, true).iconStatus());
+    }
+
+    @Test
     void oneShotUsesAbsoluteCommandAndDirectory() {
         Path work = Path.of("sub", ".", "data");
         Path binary = work.resolve("bin/../bin/rps-pack");

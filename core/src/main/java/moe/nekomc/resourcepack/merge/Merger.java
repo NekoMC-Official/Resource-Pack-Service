@@ -8,11 +8,12 @@ import moe.nekomc.resourcepack.core.ZipSource;
 /** 合并时使用同一轮构建的来源和图标快照。 */
 public interface Merger {
 
-    default MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile)
-            throws IOException {
-        return merge(sources, formatOverride, description, stagingFile, null);
-    }
-
-    MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile, Path packIcon)
+    MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile)
             throws IOException;
+
+    default MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile,
+                              Path packIcon) throws IOException {
+        if (packIcon != null) throw new MergeUnavailableException("当前合并器不支持 pack-icon");
+        return merge(sources, formatOverride, description, stagingFile);
+    }
 }

@@ -365,7 +365,7 @@ fn protection_hides_local_names_and_keeps_central_directory() {
     let payload_a = b"alpha".repeat(40);
     let payload_b = vec![9u8; 300];
 
-    let mut plain_path = dir.join("plain.zip");
+    let plain_path = dir.join("plain.zip");
     let plain_sha1 = {
         let mut writer = ZipArchiveWriter::create(&plain_path, 6).expect("create plain");
         writer.add_deflated(names[0], &payload_a).expect("plain a");
@@ -374,7 +374,7 @@ fn protection_hides_local_names_and_keeps_central_directory() {
     };
     let plain = std::fs::read(&plain_path).expect("read plain");
 
-    let mut protected_path = dir.join("protected.zip");
+    let protected_path = dir.join("protected.zip");
     let protected_sha1 = {
         let mut writer = ZipArchiveWriter::create(&protected_path, 6)
             .expect("create protected")
@@ -453,7 +453,7 @@ fn protection_hides_local_names_and_keeps_central_directory() {
     }
     assert_eq!(central_names, names, "central directory names are unchanged");
 
-    let mut again_path = dir.join("protected-again.zip");
+    let again_path = dir.join("protected-again.zip");
     {
         let mut writer = ZipArchiveWriter::create(&again_path, 6)
             .expect("create again")

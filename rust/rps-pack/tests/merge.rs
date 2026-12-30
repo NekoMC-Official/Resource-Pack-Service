@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use rps_pack::icon::Status;
 use rps_pack::{AssetKind, ConflictMode, Policy, Request, Severity, Source, merge};
 use sha1::{Digest, Sha1};
 
@@ -73,6 +74,7 @@ fn request(sources: Vec<Source>) -> Request {
         format: 0,
         description: "测试资源包".to_string(),
         pack_icon: None,
+        pack_icon_sha1: None,
         policy: Policy::Override,
         json_merge: true,
         verify_sources: false,
@@ -493,6 +495,15 @@ fn pack_icon_comes_from_highest_layer() {
     assert!(report.conflicts.is_empty(), "图标不算冲突");
 }
 
+fn icon_png() -> Vec<u8> {
+    let mut png = Vec::new();
+    {
+        let mut writer = png::Encoder::new(&mut png, 1, 1).write_header().unwrap();
+        writer.write_image_data(&[42]).unwrap();
+    }
+    png
+}
+
 #[test]
 fn configured_icon_wins_before_policy_and_guards_and_is_deterministic() {
     let dir = work("configured-icon");
@@ -500,11 +511,7 @@ fn configured_icon_wins_before_policy_and_guards_and_is_deterministic() {
     let high = dir.join("high.zip");
     write_source(&low, 46, None, &[("pack.png", b"low")]);
     write_source(&high, 46, None, &[("pack.png", b"high")]);
-    let mut png = Vec::new();
-    {
-        let mut writer = png::Encoder::new(&mut png, 1, 1).write_header().unwrap();
-        writer.write_image_data(&[42]).unwrap();
-    }
+    let png = icon_png();
     std::fs::write(dir.join("icon.png"), &png).unwrap();
     let mut req = request(vec![source("low", &low, 0), source("high", &high, 1)]);
     req.pack_icon = Some("icon.png".into());
@@ -536,6 +543,7 @@ fn configured_icon_wins_before_policy_and_guards_and_is_deterministic() {
             req.protect_paths = vec![pattern.into()];
             let (report, entries) = merge_ok(&req, &dir, &out);
             assert!(report.pack_icon_checked);
+            assert_eq!(report.pack_icon_status, Status::Applied);
             assert!(report.conflicts.is_empty());
             assert_eq!(entry(&entries, "pack.png"), Some(png.as_slice()));
             let bytes = std::fs::read(&out).unwrap();
@@ -553,6 +561,81 @@ fn configured_icon_wins_before_policy_and_guards_and_is_deterministic() {
             .message()
             .contains("受保护路径")
     );
+}
+
+#[test]
+fn missing_or_replaced_icon_retries_with_same_digest() {
+    let dir = work("retry-icon");
+    let src = dir.join("base.zip");
+    write_source(&src, 46, None, &[("pack.png", b"source")]);
+    let mut req = request(vec![source("base", &src, 0)]);
+    let png = icon_png();
+    req.pack_icon = Some("staged.png".into());
+    req.pack_icon_sha1 = Some(
+        Sha1::digest(&png)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    );
+    let out = dir.join("out.zip");
+    let staged = dir.join("staged.png");
+    for replacement in [None, Some(b"changed")] {
+        if let Some(bytes) = replacement {
+            std::fs::write(&staged, bytes).unwrap();
+        }
+        let (report, entries) = merge_ok(&req, &dir, &out);
+        assert!(report.pack_icon_checked);
+        assert_eq!(report.pack_icon_status, Status::IoError);
+        assert_eq!(entry(&entries, "pack.png"), Some(b"source".as_slice()));
+    }
+    std::fs::write(&staged, &png).unwrap();
+    let (report, entries) = merge_ok(&req, &dir, &out);
+    assert_eq!(report.pack_icon_status, Status::Applied);
+    assert_eq!(entry(&entries, "pack.png"), Some(png.as_slice()));
+}
+
+#[test]
+fn invalid_checksums_and_trailing_bytes_are_not_applied() {
+    let dir = work("strict-png");
+    let src = dir.join("base.zip");
+    write_source(&src, 46, None, &[]);
+    let mut req = request(vec![source("base", &src, 0)]);
+    req.pack_icon = Some("icon.png".into());
+    let png = icon_png();
+    let mut bad_crc = png.clone();
+    bad_crc[29] ^= 1;
+    let mut bad_adler = png.clone();
+    let idat = png.windows(4).position(|w| w == b"IDAT").unwrap();
+    let len = u32::from_be_bytes(png[idat - 4..idat].try_into().unwrap()) as usize;
+    let start_crc = idat + 4 + len;
+    bad_adler[start_crc - 1] ^= 1;
+    let crc = crc32fast::hash(&bad_adler[idat..start_crc]);
+    bad_adler[start_crc..start_crc + 4].copy_from_slice(&crc.to_be_bytes());
+    for bad in [
+        bad_crc,
+        bad_adler,
+        [png.as_slice(), b"trailing"].concat(),
+        png.repeat(2),
+    ] {
+        std::fs::write(dir.join("icon.png"), bad).unwrap();
+        let (report, entries) = merge_ok(&req, &dir, &dir.join("out.zip"));
+        assert_eq!(report.pack_icon_status, Status::Invalid);
+        assert!(report.warnings.iter().any(|w| w.contains("pack-icon")));
+        assert_eq!(entry(&entries, "pack.png"), None);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn icon_open_rejects_directory_and_file_links_even_within_root() {
+    let root = work("icon-links");
+    std::fs::create_dir(root.join("real")).unwrap();
+    std::fs::write(root.join("real/icon.png"), icon_png()).unwrap();
+    std::os::unix::fs::symlink("real", root.join("dir-link")).unwrap();
+    std::os::unix::fs::symlink("real/icon.png", root.join("file-link")).unwrap();
+    for path in ["dir-link/icon.png", "file-link"] {
+        assert!(rps_pack::icon::read(&root, Path::new(path)).is_err());
+    }
 }
 
 #[test]

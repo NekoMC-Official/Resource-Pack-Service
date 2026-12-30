@@ -203,14 +203,14 @@ ResourcePackService service = Bukkit.getServicesManager().load(ResourcePackServi
 
 - `pack_format`：取所有来源声明范围的交集；交集为空则构建失败；
 - `min_format` 和 `max_format` 按主、次版本求交集并写入边界，整数覆盖整个主版本，数组指定精确版本。下界小于 65 时也写 `supported_formats`；
-- `description` 取 `channels.<name>.description`，省略或为 `null` 时取 `merge.description`。
+- `description` 取 `channels.<name>.description`，省略或为 `null` 时取 `merge.description`，显式设为 `""` 时写入空描述。
 
 配置 `merge.target-format` 后，每个来源和输出的元数据都必须覆盖该主版本，指定的 `pack_format` 也须在交集内。未配置时来源可以不带 `pack.mcmeta`，视为不限制格式；只有所有来源都不带且请求里
 `format=0` 时才失败，并要求显式指定 `merge.pack-format`。
 
-`merge.pack-icon` 默认是空串。`channels.<name>.pack-icon` 省略或为 `null` 时继承全局值，空串关闭覆写，其它字符串指定本地文件。与来源相同，相对路径从服务端根目录解析。拒绝 `..` 路径段，绝对路径和解析链接后的真实路径也必须在根目录内。发布器只读取可读普通文件，最多读取 1 MiB 加一个字节以识别超限文件。
+`merge.pack-icon` 默认是空串。`channels.<name>.pack-icon` 省略或为 `null` 时继承全局值，空串关闭覆写，其它字符串指定本地文件。与来源相同，相对路径从服务端根目录解析。绝对路径也必须在根目录内，拒绝 `..` 路径段、符号链接和重解析点。发布器只读取可读普通文件，最多读取 1 MiB 加一个字节以识别超限文件。
 
-构建指纹包含生效描述、图标配置路径、真实路径和文件内容 SHA-1。发布器将同一份字节暂存到合并器工作目录中，供 `merge` 和 `serve` 请求的可选字段 `pack_icon` 使用。合并器验证 PNG 签名和 IHDR，要求宽高相等、每边为 1 至 512 像素，解码通过后将原始字节写入有序条目表，跳过所有来源的根目录 `pack.png`。未配置或校验失败时仍取含图标的最高层，无图标则不添加。文件错误只告警，不中止发布。仅发送图标时要求合并器返回 `pack_icon_checked: true`，旧版本缺少确认时提示更新。
+构建指纹包含生效描述、图标配置路径、真实路径和文件内容 SHA-1。发布器通过 `icon-snapshot` 在服务端根目录逐段打开图标，以同一文件句柄核验并读取。发布器从返回的原始字节计算摘要，排他创建暂存文件并写入同一份字节。`merge` 和 `serve` 请求携带 `pack_icon` 和 `pack_icon_sha1`。合并器在工作目录内按同样的句柄规则读取暂存文件，核对摘要后再解码。合并器验证 PNG 签名和 IHDR，要求宽高相等、每边为 1 至 512 像素，解码通过后将原始字节写入有序条目表，跳过所有来源的根目录 `pack.png`。未配置或校验失败时仍取含图标的最高层，无图标则不添加。文件错误只告警，不中止发布。仅发送图标时要求合并器返回 `pack_icon_checked: true`，旧版本缺少确认时提示更新。报告的 `pack_icon_status` 区分未配置、已应用、内容无效和读取失败。读取失败、暂存摘要不符或状态未知时不缓存本轮指纹，下次重建会重试。
 
 ### 5.4 确定性与安全
 

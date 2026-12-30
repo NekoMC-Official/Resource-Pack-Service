@@ -160,6 +160,44 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
 
     @Test
+    void lostOrReplacedStagingIconIsRetriedForIdenticalInputs() throws Exception {
+        var source = zip("unchanged");
+        byte[] fallback = png(16, 16, 3);
+        try (var archive = java.nio.file.FileSystems.newFileSystem(source)) {
+            Files.write(archive.getPath("pack.png"), fallback);
+        }
+        byte[] original = png(16, 16, 1);
+        byte[] replacement = png(16, 16, 2);
+        Files.write(dir.resolve("icon.png"), original);
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "icon.png")), dir, null);
+        // 取来源快照时，图标已暂存但尚未传给合并器。
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        sources.put(new PackSource() {
+            public String id() { return "source"; }
+            public int priority() { return 1; }
+            public Path file() {
+                try (var paths = Files.newDirectoryStream(dir, "rps-icon-*.tmp")) {
+                    var staged = paths.iterator().next();
+                    assertArrayEquals(original, Files.readAllBytes(staged));
+                    switch (attempts.getAndIncrement()) {
+                        case 0 -> Files.delete(staged);
+                        case 1 -> Files.write(staged, replacement);
+                    }
+                    return source;
+                } catch (IOException error) {
+                    throw new AssertionError(error);
+                }
+            }
+        });
+        var missing = checkIcon(fallback);
+        var changed = checkIcon(fallback);
+        assertTrue(changed.revision() > missing.revision());
+        var recovered = checkIcon(original);
+        assertNotEquals(missing.sha1(), recovered.sha1());
+        assertEquals(recovered, checkIcon(original));
+    }
+
+    @Test
     void unsafeAndInvalidIconsWarnWithoutBlockingPublication() throws Exception {
         sources.put(ZipSource.of("a", zip("input"), 1));
         var root = Files.createDirectory(dir.resolve("server"));
@@ -179,6 +217,8 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
             assertEquals(0, junction.waitFor(), output);
         }
         assertTrue(Files.isSameFile(target.resolve("icon.png"), link.resolve("icon.png")));
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "server/link/icon.png")), dir, null);
+        checkIcon(null); // 链接目标仍在根目录内也应拒绝。
         Files.createFile(root.resolve("empty"));
         Files.writeString(root.resolve("text"), "fake");
         Files.write(root.resolve("truncated"), java.util.Arrays.copyOf(png(1, 1, 1), 33));

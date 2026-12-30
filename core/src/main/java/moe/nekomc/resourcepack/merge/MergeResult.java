@@ -20,7 +20,17 @@ public record MergeResult(
         List<String> warnings,
         long rawBytes,
         int rawCopied,
-        long millis) {
+        long millis,
+        IconStatus iconStatus) {
+
+    public enum IconStatus { NONE, APPLIED, INVALID, IO_ERROR }
+
+    public MergeResult(Path file, String sha1, long bytes, int entries, int deduped, int format,
+                       int formatMin, int formatMax, List<Layer> layers, List<Conflict> conflicts,
+                       ConflictSummary conflictSummary, List<String> warnings, long rawBytes, int rawCopied, long millis) {
+        this(file, sha1, bytes, entries, deduped, format, formatMin, formatMax, layers, conflicts,
+                conflictSummary, warnings, rawBytes, rawCopied, millis, IconStatus.NONE);
+    }
 
     public record Layer(String id, int priority, int format, int entries) {
     }
