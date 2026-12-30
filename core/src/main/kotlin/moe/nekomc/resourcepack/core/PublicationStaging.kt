@@ -9,9 +9,10 @@ import java.util.UUID
 
 /** 临时文件与目标同一文件系统。只认本服务的命名，拒绝目录链接。 */
 internal object PublicationStaging {
+    private val iconName = Regex("""rps-icon-(?:\d+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.tmp""")
     private val owned = Regex(
         """rps-(?:merged|source|alias|backup)-\d+\.staging\.zip(?:\.stderr)?|""" +
-            """\.rps-merged-\d+\.staging\.zip\.\d+\.tmp|rps-(?:state|conflicts|icon)-\d+\.tmp"""
+            """\.rps-merged-\d+\.staging\.zip\.\d+\.tmp|rps-(?:state|conflicts)-\d+\.tmp"""
     )
 
     private fun directory(parent: Path): Path {
@@ -37,9 +38,15 @@ internal object PublicationStaging {
     }
 
     fun clean(parent: Path) {
-        Files.list(directory(parent)).use { files ->
-            files.filter { owned.matches(it.fileName.toString()) && Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
-                .forEach { Files.deleteIfExists(it) }
+        val staging = directory(parent)
+        for (dir in listOf(staging, parent)) {
+            Files.list(dir).use { files ->
+                files.filter {
+                    val name = it.fileName.toString()
+                    iconName.matches(name) || (dir == staging && owned.matches(name))
+                }.filter { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
+                    .forEach { Files.deleteIfExists(it) }
+            }
         }
     }
 }

@@ -53,7 +53,7 @@ public final class RustPackMerger implements Merger {
                           String protectMode, String protectSalt, MergeGuards guards) {
         this.guards = guards;
         this.binary = binary.toAbsolutePath().normalize();
-        this.workDir = workDir.toAbsolutePath().normalize();
+        this.workDir = resolveWorkDir(workDir);
         this.timeoutMs = timeoutMs;
         this.policy = policy;
         this.jsonMerge = jsonMerge;
@@ -64,6 +64,14 @@ public final class RustPackMerger implements Merger {
         }
         this.protectMode = mode;
         this.protectSalt = protectSalt == null ? "" : protectSalt;
+    }
+
+    private static Path resolveWorkDir(Path directory) {
+        try {
+            return directory.toRealPath();
+        } catch (IOException | SecurityException unavailable) {
+            return directory.toAbsolutePath().normalize();
+        }
     }
 
     /** JDK 文件通道不公开句柄标识，交给合并器逐段打开并在同一句柄上核验、限量读取。 */

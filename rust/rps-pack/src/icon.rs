@@ -15,11 +15,33 @@ pub enum Status {
 }
 
 pub fn read(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
-    let relative = if path.is_absolute() {
-        path.strip_prefix(root)
-            .map_err(|_| Error::new(InvalidData, "路径超出根目录"))?
-    } else {
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(Error::new(InvalidData, "图标路径不能包含 .."));
+    }
+    let real_root = root.canonicalize()?;
+    let relative = if !path.is_absolute() {
         path
+    } else if let Ok(relative) = path
+        .strip_prefix(root)
+        .or_else(|_| path.strip_prefix(&real_root))
+    {
+        relative
+    } else {
+        // 只解析到首次匹配的根，保留其下的原始路径段供逐级无跟随打开。
+        let mut prefix = std::path::PathBuf::new();
+        let mut parts = path.components();
+        loop {
+            let part = parts
+                .next()
+                .ok_or_else(|| Error::new(InvalidData, "路径超出根目录"))?;
+            prefix.push(part);
+            if parts.as_path().as_os_str().is_empty() {
+                return Err(Error::new(InvalidData, "路径超出根目录"));
+            }
+            if prefix.is_absolute() && prefix.canonicalize().is_ok_and(|dir| dir == real_root) {
+                break parts.as_path();
+            }
+        }
     };
     if relative.file_name().is_none()
         || relative
@@ -28,7 +50,7 @@ pub fn read(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
     {
         return Err(Error::new(InvalidData, "图标路径无效或包含 .."));
     }
-    let file = open(root, relative.strip_prefix(".").unwrap_or(relative))?;
+    let file = open(&real_root, relative.strip_prefix(".").unwrap_or(relative))?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(Error::new(InvalidData, "必须是普通文件"));
@@ -141,7 +163,10 @@ fn open(root: &Path, relative: &Path) -> io::Result<File> {
             return Err(Error::new(InvalidData, "路径包含重解析点或非法目录"));
         }
         let actual = final_path(&file)?;
-        if !parents.is_empty() && !actual.as_os_str().eq_ignore_ascii_case(path.as_os_str()) {
+        // 比较操作系统返回的真实父目录，文件名大小写和短名称交给文件系统解析。
+        if (parents.is_empty() && actual != root)
+            || (!parents.is_empty() && actual.parent() != path.parent())
+        {
             return Err(Error::new(InvalidData, "句柄路径与图标路径不符"));
         }
         if last {

@@ -307,12 +307,17 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         var leftovers = new java.util.ArrayList<Path>();
         for (Path root : List.of(dir, config.outputDir())) {
             Path staging = Files.createDirectories(root.resolve(".rps-staging"));
+            for (Path folder : List.of(root, staging)) {
+                leftovers.add(Files.createFile(folder.resolve("rps-icon-" + UUID.randomUUID() + ".tmp")));
+                leftovers.add(Files.createFile(folder.resolve("rps-icon-123.tmp")));
+            }
             for (String name : List.of("rps-merged-1.staging.zip", ".rps-merged-1.staging.zip.123.tmp",
                     "rps-source-13.staging.zip", "rps-alias-14.staging.zip", "rps-state-4.tmp", "rps-conflicts-3.tmp")) {
                 leftovers.add(Files.createFile(staging.resolve(name)));
             }
             for (String name : List.of("source.tmp", "alias.tmp", "user.tmp", "merged.zip.tmp", "state.json.tmp",
-                    "merged-12.staging.zip", "rps-source-22.staging.zip", ".rps-staging/user.tmp")) {
+                    "merged-12.staging.zip", "rps-source-22.staging.zip", ".rps-staging/user.tmp",
+                    "rps-icon-custom.tmp", ".rps-staging/rps-icon-bad-uuid.tmp")) {
                 Path path = root.resolve(name);
                 byte[] bytes = Files.readAllBytes(zip("preserve"));
                 Files.write(path, bytes);

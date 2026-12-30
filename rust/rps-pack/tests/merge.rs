@@ -625,6 +625,77 @@ fn invalid_checksums_and_trailing_bytes_are_not_applied() {
     }
 }
 
+fn link_directory(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let result = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-Command", "New-Item -ItemType Junction -Path $env:LINK_DIR -Target $env:REAL_DIR -ErrorAction Stop"])
+            .env("LINK_DIR", link)
+            .env("REAL_DIR", target)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+}
+
+#[test]
+fn icon_root_alias_accepts_real_and_relative_paths_but_not_child_links() {
+    let dir = work("icon-root-alias");
+    let real = dir.join("réal");
+    let alias = dir.join("link");
+    let outside = dir.join("outside");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    link_directory(&alias, &real);
+    link_directory(&real.join("escape"), &outside);
+    let png = icon_png();
+    std::fs::write(real.join("icône.png"), &png).unwrap();
+    std::fs::write(outside.join("icon.png"), &png).unwrap();
+    let src = real.join("source.zip");
+    write_source(&src, 46, None, &[("pack.png", b"source")]);
+    let mut req = request(vec![source("base", &src, 0)]);
+    let out = dir.join("out.zip");
+    for path in [
+        real.join("icône.png"),
+        alias.join("icône.png"),
+        PathBuf::from("icône.png"),
+    ] {
+        req.pack_icon = Some(path.to_string_lossy().into_owned());
+        let (report, entries) = merge_ok(&req, &alias, &out);
+        assert_eq!(
+            report.pack_icon_status,
+            Status::Applied,
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(entry(&entries, "pack.png"), Some(png.as_slice()));
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        rps_pack::icon::read(&alias, &dir.join("RÉAL/ICÔNE.PNG")).unwrap(),
+        png
+    );
+    for path in [
+        real.join("escape/icon.png"),
+        alias.join("escape/icon.png"),
+        real.join("../outside/icon.png"),
+    ] {
+        assert!(rps_pack::icon::read(&alias, &path).is_err());
+    }
+    let snapshot = |name: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rps-pack"))
+            .arg("icon-snapshot")
+            .arg(&alias)
+            .arg(name)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(snapshot("icône.png").stdout, png);
+    assert!(!snapshot("escape/icon.png").status.success());
+}
+
 #[cfg(unix)]
 #[test]
 fn icon_open_rejects_directory_and_file_links_even_within_root() {

@@ -302,10 +302,13 @@ class PackPublisher(private val plugin: PackHost) {
         try {
             val path = Path.of(name)
             require(path.none { it.toString() == ".." }) { "路径不能包含 .." }
-            val file = config.serverRoot.resolve(path)
-            require(file.startsWith(config.serverRoot)) { "路径超出服务端根目录" }
             val root = config.serverRoot.toRealPath()
-            val relative = config.serverRoot.relativize(file)
+            val relative = when {
+                !path.isAbsolute -> path
+                path.startsWith(config.serverRoot) -> config.serverRoot.relativize(path)
+                path.startsWith(root) -> root.relativize(path)
+                else -> throw IllegalArgumentException("路径超出服务端根目录")
+            }
             require(relative.toString().isNotEmpty()) { "缺少图标文件名" }
             val bytes = merger.readIcon(root, relative)
             val sha1 = Hashing.sha1Hex(bytes)
