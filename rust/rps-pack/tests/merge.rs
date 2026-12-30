@@ -72,6 +72,7 @@ fn request(sources: Vec<Source>) -> Request {
     Request {
         format: 0,
         description: "测试资源包".to_string(),
+        pack_icon: None,
         policy: Policy::Override,
         json_merge: true,
         verify_sources: false,
@@ -490,6 +491,86 @@ fn pack_icon_comes_from_highest_layer() {
         "pack.png 固定取最高层，不受 policy 影响"
     );
     assert!(report.conflicts.is_empty(), "图标不算冲突");
+}
+
+#[test]
+fn configured_icon_wins_before_policy_and_guards_and_is_deterministic() {
+    let dir = work("configured-icon");
+    let low = dir.join("low.zip");
+    let high = dir.join("high.zip");
+    write_source(&low, 46, None, &[("pack.png", b"low")]);
+    write_source(&high, 46, None, &[("pack.png", b"high")]);
+    let mut png = Vec::new();
+    {
+        let mut writer = png::Encoder::new(&mut png, 1, 1).write_header().unwrap();
+        writer.write_image_data(&[42]).unwrap();
+    }
+    std::fs::write(dir.join("icon.png"), &png).unwrap();
+    let mut req = request(vec![source("low", &low, 0), source("high", &high, 1)]);
+    req.pack_icon = Some("icon.png".into());
+    req.protected_conflict = Some(rps_pack::model::ProtectedConflict::Error);
+    let out = dir.join("out.zip");
+    let input = serde_json::json!({
+        "pack_icon": "missing.png",
+        "sources": [{"id":"low", "path":"low.zip"}]
+    });
+    std::fs::write(dir.join("request.json"), input.to_string()).unwrap();
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_rps-pack"))
+        .current_dir(&dir)
+        .args([
+            "merge",
+            "--request",
+            "request.json",
+            "--pack-icon",
+            "icon.png",
+            "--output",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    assert_eq!(entry(&read_zip(&out), "pack.png"), Some(png.as_slice()));
+    for policy in [Policy::First, Policy::Strict, Policy::Override] {
+        req.policy = policy;
+        for pattern in ["*.png", "pack.png"] {
+            req.protect_paths = vec![pattern.into()];
+            let (report, entries) = merge_ok(&req, &dir, &out);
+            assert!(report.pack_icon_checked);
+            assert!(report.conflicts.is_empty());
+            assert_eq!(entry(&entries, "pack.png"), Some(png.as_slice()));
+            let bytes = std::fs::read(&out).unwrap();
+            let second = merge(&req, &dir, &out).unwrap();
+            assert_eq!(report.sha1, second.sha1);
+            assert_eq!(bytes, std::fs::read(&out).unwrap());
+        }
+    }
+    write_source(&low, 46, None, &[("assets/demo/a.png", b"low")]);
+    write_source(&high, 46, None, &[("assets/demo/a.png", b"high")]);
+    req.protect_paths = vec!["*.png".into()];
+    assert!(
+        merge(&req, &dir, &out)
+            .unwrap_err()
+            .message()
+            .contains("受保护路径")
+    );
+}
+
+#[test]
+fn missing_or_invalid_icon_preserves_source_or_absence() {
+    let dir = work("invalid-icon");
+    let src = dir.join("base.zip");
+    let mut req = request(vec![source("base", &src, 0)]);
+    let out = dir.join("out.zip");
+    write_source(&src, 46, None, &[]);
+    assert_eq!(entry(&merge_ok(&req, &dir, &out).1, "pack.png"), None);
+    write_source(&src, 46, None, &[("pack.png", b"source")]);
+    std::fs::write(dir.join("fake.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    for path in ["fake.png", "missing.png", "../outside.png"] {
+        req.pack_icon = Some(path.into());
+        let (report, entries) = merge_ok(&req, &dir, &out);
+        assert!(report.warnings.iter().any(|w| w.contains("pack-icon")));
+        assert_eq!(entry(&entries, "pack.png"), Some(b"source".as_slice()));
+    }
 }
 
 #[test]

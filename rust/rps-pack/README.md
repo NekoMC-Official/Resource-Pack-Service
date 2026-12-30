@@ -13,6 +13,7 @@ echo '{"format":0,"description":"test","policy":"override","json_merge":true,
 ```
 
 - `--request -` 从 stdin 读 UTF-8 JSON；也可传文件路径。
+- `--pack-icon <path>` 优先于请求中的 `pack_icon`。一次性请求与 `serve` 帧均可省略该字段。仅允许工作目录内的普通文件，拒绝 `..` 与越界链接。非空 PNG 最大 1 MiB，宽高相等且不超过 512 像素。无效文件在 `warnings` 中报告并跳过覆写，`pack_icon_checked: true` 表示支持这项校验。
 - 成功 exit 0，stdout 一行 JSON：`{ok:true, sha1, bytes, entries, deduped, format,
   format_min, format_max, conflicts, warnings, millis}`。
 - 失败 exit 2，stdout 一行 `{ok:false,error}`，诊断写 stderr。
@@ -34,7 +35,7 @@ echo '{"format":0,"description":"test","policy":"override","json_merge":true,
 4. `json_merge` 为真时：`assets/*/lang/*.json`、`assets/*/sounds.json` 深层合并（高层覆盖同键）；
    `assets/*/font/*.json`、`assets/*/atlases/*.json` 的数组按高层在前拼接并按序列化去重；
    其余 JSON 与普通文件一样按路径覆盖。
-5. `pack.png` 固定取最高层（不算冲突，不受 policy 影响）。
+5. 根目录 `pack.png` 优先使用配置的 PNG 原始字节，否则取含图标的最高层，不计冲突，不受 `policy` 和 `protect_paths` 影响。
 
 未指定目标时，没有 `pack.mcmeta` 的来源视为“不提供格式约束”，照常参与合并且条目进入结果；
 只有全部来源都没有 `pack.mcmeta` 且请求的 `format` 为 0 时才失败（请求 `format > 0` 时以它为准）。

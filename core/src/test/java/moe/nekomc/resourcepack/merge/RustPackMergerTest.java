@@ -1,5 +1,6 @@
 package moe.nekomc.resourcepack.merge;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -7,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.gson.JsonParser;
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +20,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
+import javax.imageio.ImageIO;
 import moe.nekomc.resourcepack.core.Hashing;
 import moe.nekomc.resourcepack.core.ZipSource;
 import moe.nekomc.resourcepack.pack.EntryManifest;
@@ -83,12 +86,38 @@ class RustPackMergerTest {
         var sources = List.of(new ZipSource("a", true, input, "", 0, List.of()));
         try {
             Path out = dir.resolve("out.zip");
-            var result = merger.merge(sources, 46, "test", out);
+            var result = mergeWithIcon(merger, sources, work, out);
             assertEquals("x", readEntry(out, "assets/x.txt"));
             assertEquals(Hashing.sha1Hex(out), result.sha1());
         } finally {
             RustPackServe.close(binary);
         }
+    }
+
+    @Test
+    void serveRespectsEachWorkingDirectoryForTheSameBinary(@TempDir Path dir) throws IOException {
+        Path binary = requireBinary();
+        var input = zip(dir.resolve("source.zip"), Map.of("pack.png", "old"));
+        try {
+            for (String name : List.of("a", "b")) {
+                Path work = Files.createDirectory(dir.resolve(name));
+                var merger = new RustPackMerger(binary, work, 10_000, "strict", true, "off", "");
+                mergeWithIcon(merger, List.of(ZipSource.of("a", input, 0)), work, work.resolve("out.zip"));
+            }
+        } finally {
+            RustPackServe.close(binary);
+        }
+    }
+
+    private static MergeResult mergeWithIcon(RustPackMerger merger, List<ZipSource> sources, Path work, Path out)
+            throws IOException {
+        Path icon = work.resolve("icon.png");
+        ImageIO.write(new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB), "png", icon.toFile());
+        var result = merger.merge(sources, 46, "test", out, icon);
+        try (var zip = new ZipFile(out.toFile())) {
+            assertArrayEquals(Files.readAllBytes(icon), zip.getInputStream(zip.getEntry("pack.png")).readAllBytes());
+        }
+        return result;
     }
 
     @Test

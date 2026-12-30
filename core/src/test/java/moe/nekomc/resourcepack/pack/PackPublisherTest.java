@@ -2,6 +2,8 @@ package moe.nekomc.resourcepack.pack;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.net.URI;
@@ -25,7 +27,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 import java.util.stream.IntStream;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
+import javax.imageio.ImageIO;
 import moe.nekomc.resourcepack.api.BuildResult;
 import moe.nekomc.resourcepack.api.PackSource;
 import moe.nekomc.resourcepack.api.PackStatus;
@@ -73,6 +77,7 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     private String preparedUrl;
     private final List<Runnable> timers = new ArrayList<>();
     private final UUID online = UUID.randomUUID();
+    private final Logger log = Logger.getAnonymousLogger();
 
     @BeforeEach
     void start() throws IOException {
@@ -103,6 +108,101 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
         RustPackServe.close(engineConfig().rustBinary());
         http.close();
         client.close();
+    }
+
+    @Test
+    void iconSnapshotAndDescriptionInvalidateTheCache() throws Exception {
+        sources.put(ZipSource.of("a", zip("input"), 1));
+        var baseline = publisher.rebuildAsync(false).get();
+        assertTrue(baseline.ok(), baseline.error());
+        var icon = dir.resolve("icon.png");
+        byte[] first = png(1, 1, 1), second = png(1, 1, 2);
+        assertEquals(first.length, second.length);
+        Files.write(icon, first);
+        var stamp = Files.getLastModifiedTime(icon);
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "icon.png")), dir, null);
+        var built = checkIcon(first);
+        assertEquals(built, checkIcon(first));
+        Files.write(icon, second);
+        Files.setLastModifiedTime(icon, stamp);
+        var replaced = checkIcon(second);
+        assertNotEquals(built.sha1(), replaced.sha1());
+        var copy = Files.copy(icon, dir.resolve("copy.png"));
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", copy.toString())), dir, null);
+        var moved = checkIcon(second);
+        assertEquals(replaced.sha1(), moved.sha1());
+        assertTrue(moved.revision() > replaced.revision());
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", copy.toString(),
+                "channels.default.description", "updated")), dir, null);
+        assertNotEquals(moved.sha1(), checkIcon(second).sha1());
+        config = RpsConfig.load(settings(Map.of("merge.pack-icon", "icon.png",
+                "channels.default.pack-icon", "")), dir, null);
+        assertEquals(baseline.sha1(), checkIcon(null).sha1());
+    }
+
+    private BuildResult checkIcon(byte[] expected) throws Exception {
+        var result = publisher.rebuildAsync(false).get();
+        assertTrue(result.ok(), result.error());
+        try (var archive = new ZipFile(config.outputDir().resolve("merged.zip").toFile())) {
+            var entry = archive.getEntry("pack.png");
+            if (expected == null) assertNull(entry);
+            else assertArrayEquals(expected, archive.getInputStream(entry).readAllBytes());
+        }
+        return result;
+    }
+
+    private static byte[] png(int width, int height, int color) throws IOException {
+        var image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        image.setRGB(0, 0, color);
+        var out = new ByteArrayOutputStream();
+        ImageIO.write(image, "png", out);
+        return out.toByteArray();
+    }
+
+    @Test
+    void unsafeAndInvalidIconsWarnWithoutBlockingPublication() throws Exception {
+        sources.put(ZipSource.of("a", zip("input"), 1));
+        var root = Files.createDirectory(dir.resolve("server"));
+        var outside = Files.write(dir.resolve("outside.png"), png(1, 1, 3));
+        var link = root.resolve("link");
+        var target = Files.createDirectory(dir.resolve("external"));
+        Files.copy(outside, target.resolve("icon.png"));
+        try {
+            Files.createSymbolicLink(link, target);
+        } catch (java.nio.file.FileSystemException denied) {
+            if (!System.getProperty("os.name").startsWith("Windows")) throw denied;
+            // Windows 非特权账户也能创建目录联接。
+            var junction = new ProcessBuilder("pwsh", "-NoProfile", "-Command",
+                    "New-Item -ItemType Junction -Path link -Target (Resolve-Path ../external).Path -ErrorAction Stop")
+                    .directory(root.toFile()).redirectErrorStream(true).start();
+            String output = new String(junction.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, junction.waitFor(), output);
+        }
+        assertTrue(Files.isSameFile(target.resolve("icon.png"), link.resolve("icon.png")));
+        Files.createFile(root.resolve("empty"));
+        Files.writeString(root.resolve("text"), "fake");
+        Files.write(root.resolve("truncated"), java.util.Arrays.copyOf(png(1, 1, 1), 33));
+        Files.write(root.resolve("large"), new byte[1_048_577]);
+        Files.write(root.resolve("wide"), png(64, 32, 1));
+        Files.write(root.resolve("oversized"), png(513, 513, 1));
+        var warnings = new ArrayList<String>();
+        log.setFilter(record -> {
+            if (record.getLevel() == java.util.logging.Level.WARNING) warnings.add(record.getMessage());
+            return true;
+        });
+        for (String name : List.of("missing", "../outside.png", outside.toString(), "link/icon.png",
+                ".", "bad\0path", "empty", "text", "truncated", "large", "wide", "oversized")) {
+            warnings.clear();
+            config = RpsConfig.load(settings(Map.of("merge.pack-icon", name,
+                    "output.dir", dir.resolve("merged").toString())), root, null);
+            checkIcon(null);
+            assertTrue(warnings.stream().anyMatch(w -> w.contains("pack-icon") && w.contains(name)), name + warnings);
+        }
+        byte[] valid = png(512, 512, 1);
+        Files.write(root.resolve("oversized"), valid);
+        checkIcon(valid);
+        Files.delete(root.resolve("oversized"));
+        checkIcon(null);
     }
 
     @Test
@@ -659,7 +759,7 @@ class PackPublisherTest implements PackHost, PackDelivery, Scheduler, Host {
     }
 
     public RpsConfig config() { return config; }
-    public Logger logger() { return Logger.getAnonymousLogger(); }
+    public Logger logger() { return log; }
     public Path dataFolder() { return dir; }
     public StateStore stateStore() {
         if (commitWindow != null && preparedUrl != null) commitWindow.countDown();

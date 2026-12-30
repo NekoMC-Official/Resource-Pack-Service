@@ -66,20 +66,21 @@ public final class RustPackMerger implements Merger {
     }
 
     @Override
-    public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile)
+    public MergeResult merge(List<ZipSource> sources, int formatOverride, String description, Path stagingFile, Path packIcon)
             throws IOException {
         if (!Files.isRegularFile(binary)) {
             throw new MergeUnavailableException("找不到 rps-pack 可执行文件：" + binary);
         }
         Path output = stagingFile.toAbsolutePath();
         long started = System.nanoTime();
-        JsonObject served = RustPackServe.call(
-                binary,
-                workDir,
-                serveFrame(sources, formatOverride, description, stagingFile),
-                timeoutMs);
+        JsonObject request = request(sources, formatOverride, description);
+        if (packIcon != null) request.addProperty("pack_icon", packIcon.toAbsolutePath().toString());
+        JsonObject frame = new JsonObject();
+        frame.addProperty("output", output.toString());
+        frame.add("request", request);
+        JsonObject served = RustPackServe.call(binary, workDir, frame, timeoutMs);
         if (served != null) {
-            MergeResult merged = result(served.toString(), started, output);
+            MergeResult merged = result(served.toString(), started, output, packIcon != null);
             verifyReadable(output);
             return merged;
         }
@@ -93,7 +94,7 @@ public final class RustPackMerger implements Merger {
             throw new MergeUnavailableException("无法启动 rps-pack：" + error.getMessage(), error);
         }
         try (Writer stdin = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8)) {
-            stdin.write(request(sources, formatOverride, description).toString());
+            stdin.write(request.toString());
         } catch (IOException error) {
             process.destroyForcibly();
             throw new MergeUnavailableException("写入 rps-pack 请求失败：" + error.getMessage(), error);
@@ -140,7 +141,7 @@ public final class RustPackMerger implements Merger {
             if (exit != 0) {
                 throw new MergeUnavailableException("rps-pack 退出码 " + exit + "：" + stderr);
             }
-            MergeResult merged = result(stdout, started, output);
+            MergeResult merged = result(stdout, started, output, packIcon != null);
             verifyReadable(output);
             return merged;
         } finally {
@@ -206,14 +207,7 @@ public final class RustPackMerger implements Merger {
         return request;
     }
 
-    private JsonObject serveFrame(List<ZipSource> sources, int formatOverride, String description, Path stagingFile) {
-        JsonObject frame = new JsonObject();
-        frame.addProperty("output", stagingFile.toAbsolutePath().toString());
-        frame.add("request", request(sources, formatOverride, description));
-        return frame;
-    }
-
-    private MergeResult result(String stdout, long started, Path output) {
+    private MergeResult result(String stdout, long started, Path output, boolean hasIcon) {
         JsonObject json;
         try {
             json = JsonParser.parseString(stdout.strip()).getAsJsonObject();
@@ -223,6 +217,9 @@ public final class RustPackMerger implements Merger {
         if (!json.has("ok") || !json.get("ok").getAsBoolean()) {
             throw new MergeUnavailableException("rps-pack 合并失败："
                     + (json.has("error") ? json.get("error").getAsString() : "未给出原因"));
+        }
+        if (hasIcon && !bool(json, "pack_icon_checked", false)) {
+            throw new MergeUnavailableException("rps-pack 未确认 pack-icon，请更新可执行文件");
         }
         if ((!guards.paths().isEmpty() || guards.target() != null)
                 && (!json.has("guards_checked") || !json.get("guards_checked").getAsBoolean())) {

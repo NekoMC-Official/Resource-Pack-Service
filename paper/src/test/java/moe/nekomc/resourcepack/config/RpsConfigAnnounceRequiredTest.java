@@ -1,6 +1,7 @@
 package moe.nekomc.resourcepack.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.file.Paths;
 import moe.nekomc.resourcepack.platform.BukkitConfigSource;
@@ -40,6 +41,31 @@ class RpsConfigAnnounceRequiredTest {
         assertEquals(true, demo.announceRequired());
         assertEquals("demo", demo.sources().getFirst().id());
         assertEquals(java.util.Set.of(id), plan.getManaged());
+    }
+
+    @Test
+    void appearanceInheritsNullAndRejectsNonStrings() throws Exception {
+        var yaml = new YamlConfiguration();
+        yaml.loadFromString("""
+                merge: {pack-icon: global.png, description: global}
+                channels:
+                  a: {pack-icon: local.png, description: local}
+                  b: {pack-icon: ''}
+                  c: {pack-icon: null, description: null}
+                """);
+        var source = new BukkitConfigSource(yaml);
+        var channels = RpsConfig.loadChannels(source, Paths.get("."), null).getActive();
+        assertEquals("local.png", channels.get("a").packIcon());
+        assertEquals("local", channels.get("a").description());
+        assertEquals("", channels.get("b").packIcon());
+        assertEquals("global", channels.get("b").description());
+        assertEquals("global.png", channels.get("c").packIcon());
+        assertEquals("global", channels.get("c").description());
+        for (String key : java.util.List.of("merge.pack-icon", "channels.a.pack-icon", "channels.a.description")) {
+            yaml.set(key, 1);
+            assertThrows(IllegalArgumentException.class, () -> RpsConfig.loadChannels(source, Paths.get("."), null));
+            yaml.set(key, null);
+        }
     }
 
     @Test

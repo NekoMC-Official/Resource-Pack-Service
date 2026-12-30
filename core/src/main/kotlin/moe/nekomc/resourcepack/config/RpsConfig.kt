@@ -28,6 +28,8 @@ data class RpsConfig private constructor(
     private val formatOverride: Int,
     private val maxBytesValue: Long,
     private val descriptionText: String,
+    private val packIconPath: String,
+    val serverRoot: Path,
     private val outputDirectory: Path,
     private val sourceList: List<ZipSource>,
     private val watchOn: Boolean,
@@ -100,6 +102,8 @@ data class RpsConfig private constructor(
 
     /** 写进 pack.mcmeta 的描述。 */
     fun description(): String = descriptionText
+
+    fun packIcon(): String = packIconPath
 
     /** 合成包输出目录（已解析为绝对路径）。 */
     fun outputDir(): Path = outputDirectory
@@ -274,7 +278,7 @@ data class RpsConfig private constructor(
         }
 
         private val channelKeys = setOf("enabled", "uuid", "required", "announce-required", "push-mode",
-            "prompt", "reject-message", "sources")
+            "prompt", "reject-message", "sources", "pack-icon", "description")
 
         private fun loadOne(config: ConfigSource, serverRoot: Path, defaultCommunityDir: Path?, channel: PackChannel): RpsConfig {
             val prefix = "channels.${channel.id()}."
@@ -289,6 +293,8 @@ data class RpsConfig private constructor(
                 return value
             }
             val root = serverRoot.toAbsolutePath().normalize()
+            val globalIcon = config.get("merge.pack-icon") ?: ""
+            require(globalIcon is String) { "merge.pack-icon 必须是字符串" }
             val output = root.resolve(config.getString("output.dir", "merged") ?: "merged").normalize()
 
             val sources = ArrayList<ZipSource>()
@@ -402,7 +408,9 @@ data class RpsConfig private constructor(
                 protectSaltText = config.getString("merge.protect.salt", "rps-pack") ?: "rps-pack",
                 formatOverride = format,
                 maxBytesValue = config.getLong("merge.max-bytes", 104_857_600L).coerceAtLeast(1L),
-                descriptionText = config.getString("merge.description", "NekoMC 统一资源包") ?: "",
+                descriptionText = text("description", config.getString("merge.description", "NekoMC 统一资源包") ?: ""),
+                packIconPath = text("pack-icon", globalIcon),
+                serverRoot = root,
                 outputDirectory = output,
                 sourceList = sources.toList(),
                 watchOn = config.getBoolean("watch.enabled", true),

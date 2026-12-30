@@ -3,7 +3,9 @@ package moe.nekomc.resourcepack.fabric;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
+import java.awt.image.BufferedImage;
 import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -21,6 +23,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
+import javax.imageio.ImageIO;
 import moe.nekomc.resourcepack.command.CommandSenderRef;
 import moe.nekomc.resourcepack.command.RpsCommand;
 import moe.nekomc.resourcepack.api.BuildResult;
@@ -162,12 +168,68 @@ class FabricChannelsTest {
     }
 
     @Test
+    void channelAppearanceIsPublishedAndReloaded() throws Exception {
+        var image = new BufferedImage(16, 16, BufferedImage.TYPE_INT_RGB);
+        for (var name : List.of("global.png", "local.png", "source.png")) {
+            image.setRGB(0, 0, name.hashCode());
+            ImageIO.write(image, "png", dir.resolve(name).toFile());
+        }
+        try (var zip = new ZipOutputStream(Files.newOutputStream(dir.resolve("source.zip")))) {
+            zip.putNextEntry(new ZipEntry("pack.png"));
+            Files.copy(dir.resolve("source.png"), zip);
+        }
+        String yaml = """
+                delivery: {http: {bind: localhost, port: 0}}
+                watch: {enabled: false}
+                community: {enabled: false}
+                merge:
+                  rust: {binary: '%s'}
+                  pack-format: 46
+                  pack-icon: global.png
+                  description: global
+                channels:
+                  a: {sources: [{id: layer, path: source.zip}], pack-icon: local.png, description: custom}
+                  b: {sources: [{id: layer, path: source.zip}], pack-icon: '', description: other}
+                  c: {sources: [{id: layer, path: source.zip}]}
+                """.formatted(binary);
+        var config = dir.resolve("config.yml");
+        Files.writeString(config, yaml);
+        platform = new FabricPlatform(Logger.getAnonymousLogger(), dir, dir);
+        platform.reload();
+        var before = checkAppearance("a", "local.png", "custom");
+        checkAppearance("b", "source.png", "other");
+        checkAppearance("c", "global.png", "global");
+        Files.writeString(config, yaml.replace("custom", "updated"));
+        platform.reload();
+        assertNotEquals(before, checkAppearance("a", "local.png", "updated"));
+        Files.writeString(config, yaml.replace("local.png", "missing.png"));
+        platform.reload();
+        checkAppearance("a", "source.png", "custom");
+    }
+
+    private String checkAppearance(String id, String icon, String description) throws Exception {
+        var future = platform.service().channel(id).rebuildAsync(false);
+        platform.tick();
+        var result = future.get(10, TimeUnit.SECONDS);
+        assertTrue(result.ok(), result.error());
+        var path = runtime(id).getChannel().file(platform.config().outputDir(), result.sha1());
+        try (var zip = new ZipFile(path.toFile())) {
+            assertArrayEquals(Files.readAllBytes(dir.resolve(icon)), zip.getInputStream(zip.getEntry("pack.png")).readAllBytes());
+            var meta = zip.getInputStream(zip.getEntry("pack.mcmeta")).readAllBytes();
+            assertEquals(description, JsonParser.parseString(new String(meta, StandardCharsets.UTF_8))
+                    .getAsJsonObject().getAsJsonObject("pack").get("description").getAsString());
+        }
+        return result.sha1();
+    }
+
+    @Test
     void malformedChannelPlansAreRejectedBeforeActivation() throws Exception {
         var service = load("channels: {active: {}}");
         var previous = runtime("active");
         for (String invalid : List.of("channels: {default: {enabled: false}}", "channels: {a: {uuid: bad}}",
                 "channels: {'../unsafe': {}}", "channels: {a: {sources: [invalid]}}",
                 "channels: {a: {enabled: 1}}", "channels: {a: {push-mode: invalid}}",
+                "channels: {a: {pack-icon: false}}", "channels: {a: {description: [invalid]}}",
                 "channels: {a: {uuid: '%1$s'}, b: {uuid: '%1$s'}}".formatted(UUID.randomUUID()),
                 "channels: {active: {}}\nreconcile: {managed-channels: {active: '" + UUID.randomUUID() + "'}}", "channels: [")) {
             assertThrows(IllegalArgumentException.class, () -> load(invalid), invalid);

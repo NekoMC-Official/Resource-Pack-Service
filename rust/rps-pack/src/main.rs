@@ -19,7 +19,7 @@ fn main() {
         Some("merge") => run_merge(&args),
         Some("serve") => run_serve(&args),
         _ => {
-            eprintln!("用法: rps-pack merge --request - --output <path>");
+            eprintln!("用法: rps-pack merge --request - --output <path> [--pack-icon <path>]");
             std::process::exit(64);
         }
     }
@@ -59,6 +59,7 @@ fn run_merge(args: &[String]) {
             .unwrap_or_else(|| fail(&format!("{key} 缺少参数")));
         match key.as_str() {
             "--request" | "--output" => {}
+            "--pack-icon" => request.pack_icon = Some(value.clone()),
             "--protect-path" => request.protect_paths.push(value.clone()),
             "--protected-conflict" => {
                 request.protected_conflict = Some(match value.as_str() {

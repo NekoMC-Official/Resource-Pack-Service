@@ -2,6 +2,7 @@ package moe.nekomc.resourcepack.pack
 
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
@@ -18,6 +19,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import moe.nekomc.resourcepack.api.BuildResult
+import moe.nekomc.resourcepack.config.RpsConfig
 import moe.nekomc.resourcepack.core.Hashing
 import moe.nekomc.resourcepack.core.PublicationStaging
 import moe.nekomc.resourcepack.core.ZipSource
@@ -292,6 +294,34 @@ class PackPublisher(private val plugin: PackHost) {
     @JvmOverloads
     fun diffReport(limit: Int = 20): List<String> = EntryManifest.report(reportDir(plugin.config().outputDir()), limit)
 
+    private fun snapshotIcon(config: RpsConfig, fingerprint: SourceFingerprint, temporary: MutableList<Path>): Path? {
+        val name = config.packIcon()
+        if (name.isEmpty()) return null
+        fingerprint.add("pack-icon").add(name)
+        try {
+            val path = Path.of(name)
+            require(path.none { it.toString() == ".." }) { "路径不能包含 .." }
+            val file = config.serverRoot.resolve(path)
+            require(file.startsWith(config.serverRoot)) { "路径超出服务端根目录" }
+            val real = file.toRealPath()
+            require(real.startsWith(config.serverRoot.toRealPath())) { "链接超出服务端根目录" }
+            require(Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS) && Files.isReadable(real)) {
+                "必须是可读的普通文件"
+            }
+            val limit = 1 shl 20
+            val bytes = Files.newInputStream(real, LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(limit + 1) }
+            require(bytes.size in 1..limit) { "文件须非空且不超过 1 MiB" }
+            // 在合并器工作目录内暂存，避免摘要计算后再打开可被替换的原文件。
+            val copy = PublicationStaging.create(plugin.dataFolder(), "icon").also { temporary.add(it) }
+            Files.write(copy, bytes)
+            fingerprint.add(real.toString()).add(Hashing.sha1Hex(bytes))
+            return copy
+        } catch (error: Exception) {
+            plugin.logger().warning("通道 ${channel.id()} 跳过 pack-icon 覆写 $name：" + detail(error))
+            return null
+        }
+    }
+
     private fun build(announce: Boolean) {
         val config = plugin.config()
         val output = config.outputDir()
@@ -311,6 +341,7 @@ class PackPublisher(private val plugin: PackHost) {
 
         try {
             val fingerprint = SourceFingerprint.create().add(config.packFormat().toString()).add(config.description())
+            val icon = snapshotIcon(config, fingerprint, temporary)
             val included = linkedMapOf<String, String>()
             val zips = sources.map { source ->
                 val id = source.id()
@@ -343,8 +374,11 @@ class PackPublisher(private val plugin: PackHost) {
             }
 
             val created = if (zips.isEmpty()) null else staging("merged")
-            val result = created?.let { merger().merge(zips, config.packFormat(), config.description(), it) }
-            result?.warnings()?.forEach { plugin.logger().warning(it) }
+            val result = created?.let { merger().merge(zips, config.packFormat(), config.description(), it, icon) }
+            result?.warnings()?.forEach { warning ->
+                plugin.logger().warning(if (icon == null) warning
+                    else warning.replace(icon.toAbsolutePath().toString(), "(${channel.id()}) ${config.packIcon()}"))
+            }
             if (result != null && result.bytes() > config.maxBytes()) {
                 error("合成包 ${result.bytes()} 字节，超过 merge.max-bytes=${config.maxBytes()}")
             }

@@ -9,7 +9,7 @@ import java.nio.file.Path
 internal object PublicationStaging {
     private val owned = Regex(
         """rps-(?:merged|source|alias|backup)-\d+\.staging\.zip(?:\.stderr)?|""" +
-            """\.rps-merged-\d+\.staging\.zip\.\d+\.tmp|rps-(?:state|conflicts)-\d+\.tmp"""
+            """\.rps-merged-\d+\.staging\.zip\.\d+\.tmp|rps-(?:state|conflicts|icon)-\d+\.tmp"""
     )
 
     private fun directory(parent: Path): Path {
